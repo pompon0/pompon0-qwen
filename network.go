@@ -11,6 +11,10 @@ import (
 	"strings"
 )
 
+// pastaDNS is a synthetic guest endpoint forwarded by pasta to the host resolver,
+// including a loopback systemd-resolved stub. Keep it in sync with --dns-forward.
+var pastaDNS = netip.MustParseAddrPort("169.254.1.1:53")
+
 // Localnet lists explicitly allowed TCP/UDP host:port destinations. Only names
 // explicitly listed by the user are resolved; Qwen settings cannot add entries.
 type Localnet []localEndpoint

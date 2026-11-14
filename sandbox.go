@@ -59,8 +59,9 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 		"--userns=host", "--user=0:0", "--pid=private", "--ipc=private", "--uts=private",
 		// Separate guest addresses prevent host model servers being shadowed by
 		// pasta's default of copying the host's own addresses into the container.
-		"--network=pasta:-a,10.0.2.100,-n,24,-g,10.0.2.2,-a,fd00:2::100,-g,fd00:2::2,--no-map-gw",
-		"--dns=none", "--no-hosts", "--http-proxy=false", "--log-driver=none", "--init",
+		// Podman generates resolv.conf with this forwarder and host search domains.
+		"--network=pasta:-a,10.0.2.100,-n,24,-g,10.0.2.2,-a,fd00:2::100,-g,fd00:2::2,--no-map-gw,--dns-forward," + pastaDNS.Addr().String(),
+		"--no-hosts", "--http-proxy=false", "--log-driver=none", "--init",
 		"--tmpfs=/tmp:rw,nosuid,nodev", "--tmpfs=/run:rw,nosuid,nodev",
 		"--workdir", config.WorkingDirectory,
 	}
@@ -152,7 +153,8 @@ func bindMount(source, target string, writable bool) string {
 
 // writeRunFiles assembles the externally managed rootfs passed to Podman; it
 // does not build or extract a container image. It creates mount-point directories,
-// /usr symlinks, and generated hosts/DNS/hostname/passwd/group files. Podman overlays
+// /usr symlinks, and generated hosts/hostname/passwd/group files. Podman supplies
+// resolv.conf using pasta's DNS forwarder and the host's DNS search domains, and overlays
 // separate writable tmpfs mounts on /tmp and /run, so their contents do
 // not live in this skeleton. The diagnostic host-canary stays outside rootfs.
 func writeRunFiles(runDir, home string, mode Mode) error {
@@ -170,11 +172,10 @@ func writeRunFiles(runDir, home string, mode Mode) error {
 		}
 	}
 	files := map[string]string{
-		"etc/resolv.conf": "nameserver 1.1.1.1\n",
-		"etc/hosts":       "127.0.0.1 localhost\n::1 localhost\n",
-		"etc/passwd":      fmt.Sprintf("qwen:x:0:0:Qwen:%s:/usr/bin/bash\n", home),
-		"etc/group":       "qwen:x:0:\n",
-		"etc/hostname":    "qwen-box\n",
+		"etc/hosts":    "127.0.0.1 localhost\n::1 localhost\n",
+		"etc/passwd":   fmt.Sprintf("qwen:x:0:0:Qwen:%s:/usr/bin/bash\n", home),
+		"etc/group":    "qwen:x:0:\n",
+		"etc/hostname": "qwen-box\n",
 	}
 	for name, contents := range files {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(contents), 0o600); err != nil {

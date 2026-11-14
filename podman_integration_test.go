@@ -264,6 +264,23 @@ func TestPodmanProbe(t *testing.T) {
 	if _, err := os.Stat(os.Getenv("POMPON_TEST_CANARY")); !os.IsNotExist(err) {
 		t.Fatal("host-only path was exposed", err)
 	}
+	// Exercise DNS over both transports after installing the firewall, including
+	// pasta's translation to a host loopback resolver when configured there.
+	for _, protocol := range []string{"udp", "tcp"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, address string) (net.Conn, error) {
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, protocol, address)
+		}}
+		addresses, err := resolver.LookupNetIP(ctx, "ip4", "example.com.")
+		cancel()
+		if err != nil || len(addresses) == 0 {
+			t.Fatalf("DNS over %s through pasta failed: %v", protocol, err)
+		}
+	}
+	if err := probeTCP(t.Context(), netip.AddrPortFrom(pastaDNS.Addr(), 80)); !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EHOSTUNREACH) && !errors.Is(err, unix.ENETUNREACH) {
+		t.Fatalf("non-DNS port on the DNS forwarder was not explicitly rejected: %v", err)
+	}
 	client := http.Client{Timeout: 3 * time.Second}
 	response, err := client.Get("http://" + os.Getenv("POMPON_TEST_MODEL"))
 	if err != nil {

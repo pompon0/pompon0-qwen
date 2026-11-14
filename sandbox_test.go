@@ -28,9 +28,17 @@ func TestPodmanPlan(t *testing.T) {
 			}
 		}
 		for _, argument := range plan.RunArguments {
+			if argument == "--dns=none" {
+				t.Fatal("Podman must generate resolver configuration")
+			}
 			if strings.Contains(argument, "--ipv4-only") || strings.Contains(argument, "--ipv6-only") {
 				t.Fatal("sandbox must allow both IP families")
 			}
+		}
+		if !slices.ContainsFunc(plan.RunArguments, func(argument string) bool {
+			return strings.HasPrefix(argument, "--network=pasta:") && strings.Contains(argument, ",--dns-forward,169.254.1.1")
+		}) {
+			t.Fatal("pasta must forward DNS to the host resolver")
 		}
 		if !containsSequence(plan.RunArguments, []string{"--", "/run-dir/rootfs", "/usr/bin/sleep", "infinity"}) {
 			t.Fatal("container must start only trusted sleep")

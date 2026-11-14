@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -130,7 +131,8 @@ func installFirewall(input io.Reader) error {
 
 func (policy NetworkPolicy) outputRules() [][]expr.Any {
 	rules := [][]expr.Any{accept(metaEquals(expr.MetaKeyOIFNAME, []byte("lo\x00"))...)}
-	for _, endpoint := range policy.Localnet {
+	// Only DNS may reach pasta's synthetic resolver despite the link-local block.
+	for _, endpoint := range slices.Concat([]netip.AddrPort{pastaDNS}, policy.Localnet) {
 		for _, protocol := range []byte{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
 			expressions := destinationMatches(netip.PrefixFrom(endpoint.Addr(), endpoint.Addr().BitLen()))
 			expressions = append(expressions, metaEquals(expr.MetaKeyL4PROTO, []byte{protocol})...)

@@ -199,10 +199,15 @@ CGNAT, multicast, and reserved/documentation ranges. Host interfaces and routes
 are not inspected: public addresses remain allowed even when assigned to the
 host or used on a directly connected network. Each blacklist prefix has its own
 nftables rule; overlapping prefixes are valid without sorting or merging. DNS
-uses `1.1.1.1`. Public IPv6 connectivity depends on
+uses pasta's synthetic forwarder at `169.254.1.1:53`, with TCP and UDP allowed
+only on that port. Pasta forwards queries to the host's first configured DNS
+server, including a loopback systemd-resolved stub. Podman supplies the resolver
+configuration and host DNS search domains, so Tailscale split DNS and short
+names work when configured on the host. Public IPv6 connectivity depends on
 the host's IPv6 routes; the launcher does not disable either address family.
 
-Local access is controlled only by the launcher's explicit `--localnet` flag:
+Apart from the DNS forwarder, local access is controlled only by the launcher's
+explicit `--localnet` flag:
 
 - Use comma-separated `IP:port` or `dns:port` endpoints, with brackets around IPv6.
   Each entry allows both TCP and UDP on the specified port.
@@ -216,12 +221,14 @@ Local access is controlled only by the launcher's explicit `--localnet` flag:
 - DNS entries are resolved on the host before constructing the whitelist or
   creating the pod. All returned IPv4 and IPv6 addresses are allowed on the
   specified port for both TCP and UDP. Lookup failure aborts startup without a partial whitelist.
-- Only the explicitly listed or resolved IP addresses and ports bypass blocks. Other
+- Apart from the DNS forwarder, only explicitly listed or resolved IP addresses
+  and ports bypass blocks. Other
   ports remain blocked. Repeating the flag replaces the previous list.
 - Qwen configuration, credentials, forwarded environment variables, and arguments
   after `--` cannot grant exceptions. The launcher does not parse model settings.
-- Qwen resolves DNS names independently using the sandbox's public DNS servers;
-  resolution is assumed to remain stable after startup.
+- Qwen resolves DNS names independently through the host resolver via pasta;
+  resolution is assumed to remain stable after startup. Resolving a private
+  address does not grant access: the model endpoint still needs `--localnet`.
 - Exceptions are fixed at startup. Relaunch to pick up DNS changes or a new list.
 - Loopback and link-local addresses are not translated into host access. The
   virtual subnets are `10.0.2.0/24` and `fd00:2::/64`; guest addresses differ from
@@ -265,9 +272,10 @@ private PID/IPC/UTS/network namespaces, an init process, a read-only root
 filesystem, and its standard seccomp restrictions.
 All workload capabilities are dropped and privilege gains are disabled.
 
-The launcher generates `/etc/hosts` with localhost entries,
-`/etc/resolv.conf` with its fixed public DNS server, `/etc/hostname` with
+The launcher generates `/etc/hosts` with localhost entries, `/etc/hostname` with
 `qwen-box`, and minimal `/etc/passwd` and `/etc/group` entries for `qwen`.
+Podman generates `/etc/resolv.conf` with pasta's DNS forwarder and the host's
+DNS search domains.
 The passwd entry and `HOME` use the resolved host home path. `/bin`, `/sbin`,
 `/lib`, and `/lib64` are symlinks into the read-only `/usr` mount. Selected host
 name-service files and certificate directories are also mounted read-only.

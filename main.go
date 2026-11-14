@@ -184,7 +184,8 @@ Options:
 
 Use qwen-box help [command] for launcher command help.
 Arguments after -- are forwarded to Qwen Code unchanged, including -h/--help.
-Only --localnet grants local network exceptions; Qwen settings and arguments do not.
+DNS uses the host resolver through pasta's DNS forwarder.
+Other local network exceptions require --localnet; Qwen settings and arguments cannot grant them.
 
 Requires Podman, Node.js, and npm.
 npm installs and caches the selected Qwen version at runtime inside the sandbox.
