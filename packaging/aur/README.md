@@ -6,7 +6,7 @@ uses a different name. This VCS package needs no release tags: `pkgver()` uses
 the upstream commit count and abbreviated commit ID.
 
 The package installs `/usr/bin/qwen-box` and its documentation. Pacman
-manages the launcher and its sandbox dependencies, including Node.js 22 or later
+manages the launcher and its sandbox dependencies, including crun, Node.js 22 or later,
 and npm. Qwen Code is fetched at runtime by npm inside the sandbox, using
 `--qwen-version` (default `latest`) to select a release or dist-tag. npm caches
 installations in `~/.cache/qwen-box/npm`, shared only across launcher runs.
@@ -25,7 +25,8 @@ Runtime mounting structure:
 - Selected repository → the same absolute path: writable, except its root
   `.git` is mounted read-only.
 - Host `/usr` → sandbox `/usr`: read-only programs and libraries.
-- Launcher executable → sandbox `/opt/qwen-box`: read-only firewall setup and health-check.
+- Host `/dev/net/tun` → sandbox `/dev/net/tun` via Podman’s device option.
+- Launcher executable → sandbox `/opt/qwen-box`: read-only launcher and health-check.
 - `/tmp/qwen-box-run-*/rootfs/` → sandbox `/`: a temporary skeleton passed
   to Podman with `--rootfs`, without building or downloading an image.
 - Fresh tmpfs mounts → sandbox `/tmp` and `/run`: writable temporary files.
@@ -34,16 +35,19 @@ Runtime mounting structure:
 
 See the main README for the complete mount layout and cleanup behavior.
 
-DNS uses pasta's forwarder at `169.254.1.1:53` to reach the host resolver,
-including systemd-resolved and Tailscale split DNS. Podman supplies host search
-domains. Other local network exceptions require the launcher's explicit comma-separated
+The launcher selects crun, disables per-container cgroups, and uses a private
+Podman runtime directory and container store for each launch.
+
+The launcher resolves endpoint names on the host and writes them to the
+sandbox's `/etc/hosts` before launch. Podman uses rootless pasta for networking,
+and the launcher installs the egress firewall before starting Qwen. Local
+network exceptions require the
+launcher's explicit comma-separated
 `--localnet host:port,...` flag. Literal IPs and DNS names are accepted; names are
-resolved on the host before the whitelist is constructed. Qwen resolves names
-independently; resolution is assumed to remain stable after startup.
+resolved on the host before the whitelist is constructed.
 Each listed port is allowed for both TCP and UDP.
 Qwen configuration and forwarded Qwen arguments never grant
-exceptions; without the flag, non-public destinations other than the DNS
-forwarder remain blocked.
+exceptions to the private address blocks.
 The blacklist uses fixed private/special-use ranges. The launcher does not
 inspect host addresses or routes and does not invoke `ip`; publicly routable
 host and LAN addresses follow the normal public-egress policy.

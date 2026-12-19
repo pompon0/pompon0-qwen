@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"slices"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
@@ -73,8 +72,7 @@ func newNetworkPolicy(localnet []netip.AddrPort) NetworkPolicy {
 	return NetworkPolicy{Blocked: blockedPrefixes, Localnet: localnet}
 }
 
-// Rules are installed only inside the managed Podman container, before Qwen.
-// No host firewall is modified. Explicit localnet exceptions precede destination blocks.
+// Install applies the egress policy before the workload starts.
 func (policy NetworkPolicy) Install() error {
 	connection, err := nftables.New()
 	if err != nil {
@@ -107,43 +105,43 @@ func (policy NetworkPolicy) Install() error {
 	return nil
 }
 
-// installFirewall runs as the trusted setup process in the container namespace.
-// It reads only the supervisor's policy, without discovering host configuration.
-func installFirewall(input io.Reader) error {
+// readNetworkPolicy reads the supervisor's policy.
+func readNetworkPolicy(input io.Reader) (NetworkPolicy, error) {
 	var policy NetworkPolicy
 	decoder := json.NewDecoder(input)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&policy); err != nil {
-		return fmt.Errorf("decode firewall policy: %w", err)
+		return NetworkPolicy{}, fmt.Errorf("decode firewall policy: %w", err)
 	}
 	for _, prefix := range policy.Blocked {
 		if !prefix.IsValid() || prefix.Addr().Zone() != "" {
-			return fmt.Errorf("invalid blocked prefix %s", prefix)
+			return NetworkPolicy{}, fmt.Errorf("invalid blocked prefix %s", prefix)
 		}
 	}
 	for _, endpoint := range policy.Localnet {
 		if !endpoint.IsValid() || endpoint.Port() == 0 || endpoint.Addr().Zone() != "" {
-			return fmt.Errorf("invalid localnet endpoint %s", endpoint)
+			return NetworkPolicy{}, fmt.Errorf("invalid localnet endpoint %s", endpoint)
 		}
 	}
-	return policy.Install()
+	return policy, nil
 }
 
 func (policy NetworkPolicy) outputRules() [][]expr.Any {
+	// Traffic routed to lo stays in the namespace, including nftables
+	// reject replies addressed to the sandbox's own interface addresses.
 	rules := [][]expr.Any{accept(metaEquals(expr.MetaKeyOIFNAME, []byte("lo\x00"))...)}
-	// Only DNS may reach pasta's synthetic resolver despite the link-local block.
-	for _, endpoint := range slices.Concat([]netip.AddrPort{pastaDNS}, policy.Localnet) {
+	// IPv6 needs outbound neighbor discovery and router solicitation.
+	// These control messages do not grant TCP/UDP access to blocked destinations.
+	for _, kind := range []ipv6.ICMPType{ipv6.ICMPTypeRouterSolicitation, ipv6.ICMPTypeNeighborSolicitation, ipv6.ICMPTypeNeighborAdvertisement} {
+		rules = append(rules, icmpv6Rule(kind, true))
+	}
+	for _, endpoint := range policy.Localnet {
 		for _, protocol := range []byte{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
 			expressions := destinationMatches(netip.PrefixFrom(endpoint.Addr(), endpoint.Addr().BitLen()))
 			expressions = append(expressions, metaEquals(expr.MetaKeyL4PROTO, []byte{protocol})...)
 			expressions = append(expressions, payloadEquals(expr.PayloadBaseTransportHeader, 2, binaryutil.BigEndian.PutUint16(endpoint.Port()))...)
 			rules = append(rules, accept(expressions...))
 		}
-	}
-	// IPv6 needs outbound neighbor discovery and router solicitation.
-	// These control messages do not grant TCP/UDP access to blocked destinations.
-	for _, kind := range []ipv6.ICMPType{ipv6.ICMPTypeRouterSolicitation, ipv6.ICMPTypeNeighborSolicitation, ipv6.ICMPTypeNeighborAdvertisement} {
-		rules = append(rules, icmpv6Rule(kind, true))
 	}
 	// Separate prefix rules accept overlaps without userspace interval merging.
 	for _, prefix := range policy.Blocked {

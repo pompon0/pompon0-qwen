@@ -2,9 +2,9 @@
 
 A rootless Linux launcher for Qwen Code.
 It runs rootless Podman with an explicitly assembled root filesystem and no
-container image. Programs and libraries come from read-only host mounts. Podman and pasta
-own process isolation, mounts, and networking; the launcher installs a destination
-policy before executing Qwen.
+container image. Programs and libraries come from read-only host mounts. Podman
+provides process and filesystem isolation. Podman uses pasta for networking,
+and the launcher installs an nftables destination policy before starting Qwen.
 
 ## Arch Linux package
 
@@ -16,9 +16,25 @@ The package builds from source with Go 1.27.3 or later and installs the launcher
 at `/usr/bin/qwen-box`. Pacman manages its sandbox dependencies, including
 Node.js 22 or later and npm. Qwen Code is installed by npm at runtime inside the
 sandbox; no existing Qwen installation or nvm setup is required. Run as your
-ordinary user with working rootless Podman and pasta networking. A single UID/GID
-mapping is sufficient for this one-user rootfs; subordinate ranges remain useful
-for normal multi-user container images.
+ordinary user with working rootless Podman and crun on a Linux kernel with
+nftables support. The sandbox preserves the caller’s UID and GID with Podman’s
+`keep-id` mode. One UID/GID mapping suffices for this one-user rootfs.
+
+The launcher runs rootless Podman with crun and `--cgroups=disabled`.
+Each launch gets a private Podman runtime directory and container store under
+the launcher's temporary directory. Podman uses those paths for startup,
+execution, and cleanup, independently of the caller's `XDG_RUNTIME_DIR`.
+
+Rootless pasta needs access to `/dev/net/tun`. Podman also passes that device
+into the sandbox. Access to the device is subject to the kernel's namespace
+capability checks.
+
+Pasta reads and writes Ethernet frames through a TAP interface inside the
+sandbox. On the host side it opens ordinary TCP and UDP sockets and relays
+traffic in userspace. A TCP connection from the sandbox therefore has a
+separate host-side handshake. A veth pair would carry packets directly between
+the two network namespaces in the kernel, preserving the end-to-end TCP
+connection. [Pasta architecture](https://passt.top/passt/about/#pasta)
 
 ## Run in a Git repository
 
@@ -135,14 +151,13 @@ host home path.
 - `~/.cache/qwen-box/` → `~/.cache/`: the entire writable cache directory,
   shared across all launcher executions and repositories.
 - `/usr` → the same path: read-only host programs and libraries.
-- `/etc/nsswitch.conf` → the same path, when present: read-only libc lookup
-  configuration for hostnames and users.
 - `/etc/ssl/certs` and `/etc/ca-certificates` → the same paths, when present:
   read-only host CA trust material for TLS verification.
 - Other host `/etc` contents are not mounted: read-only access would still
   expose unrelated configuration and potentially secrets. DNS, hosts, and
   user/group files are generated for the sandbox instead.
-- Launcher executable → `/opt/qwen-box`: read-only firewall setup and health-check.
+- `/dev/net/tun` → sandbox `/dev/net/tun` via Podman’s device option.
+- Launcher executable → `/opt/qwen-box`: read-only launcher and health-check.
 - `/tmp/qwen-box-run-*/rootfs/` → `/`: a read-only skeleton for one launch.
 - Fresh Podman tmpfs mounts → `/tmp` and `/run`: writable temporary storage,
   discarded with the container.
@@ -193,21 +208,20 @@ and uses the host `TERM`.
 
 ### Network access
 
-Public IPv4 and IPv6 egress is allowed. A fixed blacklist blocks private and
+Public IPv4 and IPv6 TCP and UDP egress is allowed. A fixed blacklist blocks private and
 special-use address ranges in both families, including loopback, link-local,
 CGNAT, multicast, and reserved/documentation ranges. Host interfaces and routes
 are not inspected: public addresses remain allowed even when assigned to the
 host or used on a directly connected network. Each blacklist prefix has its own
-nftables rule; overlapping prefixes are valid without sorting or merging. DNS
-uses pasta's synthetic forwarder at `169.254.1.1:53`, with TCP and UDP allowed
-only on that port. Pasta forwards queries to the host's first configured DNS
-server, including a loopback systemd-resolved stub. Podman supplies the resolver
-configuration and host DNS search domains, so Tailscale split DNS and short
-names work when configured on the host. Public IPv6 connectivity depends on
-the host's IPv6 routes; the launcher does not disable either address family.
+nftables rule; overlapping prefixes are valid without sorting or merging.
+The host resolves the npm registry, supported default provider hosts, the
+hostname in `OPENAI_BASE_URL`, and names supplied with `--localnet` before
+launch. The launcher writes their addresses to `/etc/hosts`. For other names,
+the sandbox queries Cloudflare's public DNS at `1.1.1.1` or
+`2606:4700:4700::1111`, subject to the same egress firewall as other traffic.
+Public IPv6 connectivity depends on the host's IPv6 routes.
 
-Apart from the DNS forwarder, local access is controlled only by the launcher's
-explicit `--localnet` flag:
+Local access is controlled by the launcher's explicit `--localnet` flag.
 
 - Use comma-separated `IP:port` or `dns:port` endpoints, with brackets around IPv6.
   Each entry allows both TCP and UDP on the specified port.
@@ -218,25 +232,20 @@ explicit `--localnet` flag:
 - For hostnames, use `qwen-box --localnet=ollama.lan:11434`.
 - Entries must include a numeric nonzero port. URLs, CIDRs, scoped IPv6
   addresses, and empty entries are rejected. `--localnet=` explicitly allows none.
-- DNS entries are resolved on the host before constructing the whitelist or
-  creating the pod. All returned IPv4 and IPv6 addresses are allowed on the
-  specified port for both TCP and UDP. Lookup failure aborts startup without a partial whitelist.
-- Apart from the DNS forwarder, only explicitly listed or resolved IP addresses
-  and ports bypass blocks. Other
-  ports remain blocked. Repeating the flag replaces the previous list.
+- Hostname entries are resolved on the host. Each resolved IPv4 and IPv6
+  address goes into the sandbox's `/etc/hosts` and is allowed on the specified
+  port for TCP and UDP. Lookup failure aborts startup.
+- Only explicitly listed or resolved IP addresses and ports bypass the private
+  address blocks. Repeating the flag replaces the previous list.
 - Qwen configuration, credentials, forwarded environment variables, and arguments
   after `--` cannot grant exceptions. The launcher does not parse model settings.
-- Qwen resolves DNS names independently through the host resolver via pasta;
-  resolution is assumed to remain stable after startup. Resolving a private
-  address does not grant access: the model endpoint still needs `--localnet`.
-- Exceptions are fixed at startup. Relaunch to pick up DNS changes or a new list.
-- Loopback and link-local addresses are not translated into host access. The
-  virtual subnets are `10.0.2.0/24` and `fd00:2::/64`; guest addresses differ from
-  host addresses so services on the host are not shadowed by the guest.
+- Add additional service hostnames via `--localnet`. Private model endpoints
+  still require `--localnet` when their hostname is supplied by `OPENAI_BASE_URL`.
+  Relaunch to refresh lookup results and exceptions.
+- Loopback connections stay inside the sandbox. Access to non-loopback local
+  addresses follows the normal port-specific policy.
 
 The well-known NAT64 prefix follows the equivalent IPv4 destination blocks.
-IPv6 control traffic needed for neighbor/router discovery and path-MTU errors
-is allowed without granting TCP/UDP access to blocked destinations.
 
 ## Code layout
 
@@ -248,6 +257,7 @@ is allowed without granting TCP/UDP access to blocked destinations.
 | `tools.go` | Host tool commands, npm version selection, shared configuration inputs, and credential seeding |
 | `policy.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs, explicit host mounts, and Podman command arguments |
+| `templates/` | Embedded templates for sandbox files |
 | `supervisor.go` | Podman setup, workload execution, cancellation, and container cleanup |
 | `check.go` | Native Go sandbox health-check, including Qwen installation and execution |
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |
@@ -255,9 +265,7 @@ is allowed without granting TCP/UDP access to blocked destinations.
 The launcher registers version, localnet, and help flags with `pflag`, selects
 the optional mode from launcher positional arguments, and passes only arguments
 after `--` to Qwen without inspecting them.
-The launcher is mounted read-only inside every sandbox for firewall setup and
-also runs the checks for `health-check`.
-There is no custom namespace/TAP helper or embedded network stack.
+The launcher is mounted read-only inside every sandbox for health checks.
 
 ## Isolation boundary
 
@@ -270,15 +278,16 @@ root filesystem. The host's `/` is not mounted as the container root. Host
 launcher cache, and shared launcher Qwen state remain writable. Podman supplies
 private PID/IPC/UTS/network namespaces, an init process, a read-only root
 filesystem, and its standard seccomp restrictions.
-All workload capabilities are dropped and privilege gains are disabled.
+All workload capabilities are dropped in the sandbox user namespace. The
+workload can create a child user namespace and map its own UID and GID there.
 
-The launcher generates `/etc/hosts` with localhost entries, `/etc/hostname` with
-`qwen-box`, and minimal `/etc/passwd` and `/etc/group` entries for `qwen`.
-Podman generates `/etc/resolv.conf` with pasta's DNS forwarder and the host's
-DNS search domains.
+The launcher renders `/etc/hosts` with localhost and endpoint entries,
+`/etc/hostname` with `qwen-box`, and minimal `/etc/passwd` and `/etc/group`
+entries for `qwen`. The sandbox uses glibc’s default lookup order, checking
+`/etc/hosts` first and falling back to the public resolvers in `/etc/resolv.conf`.
 The passwd entry and `HOME` use the resolved host home path. `/bin`, `/sbin`,
 `/lib`, and `/lib64` are symlinks into the read-only `/usr` mount. Selected host
-name-service files and certificate directories are also mounted read-only.
+certificate directories are also mounted read-only.
 
 Podman mounts fresh writable tmpfs filesystems over `/tmp` and `/run` with
 `nosuid,nodev`. These hide the corresponding skeleton directories and do not
@@ -287,21 +296,15 @@ permissions alone would not make those paths writable. These tmpfs filesystems
 are separate from the launcher's `/tmp/qwen-box-run-*` directory and
 disappear when the container is removed.
 
-Initially only a trusted `sleep` process runs. A trusted `podman exec --privileged`
-invocation runs the read-only launcher at `/opt/qwen-box` to install nftables rules
-through the Go Netlink API inside the container's network namespace. No `nft`
-executable or userspace nftables library is required. The supervisor sends the
-policy as JSON on stdin; setup does not load Qwen or project configuration. Then
-Qwen is started by an ordinary `podman exec` with no capabilities. This setup
-privilege belongs to the rootless namespace and never requires host root. Failure
-to install the policy aborts startup. The policy permits public IPv4/IPv6 and exact
-explicit `--localnet` TCP/UDP exceptions; the fixed non-public ranges remain
-blocked in both address families. Public host/LAN addresses are not blocked.
-No host firewall rules are changed.
+Initially only a trusted `sleep` process runs. The launcher uses
+`podman unshare` to enter Podman’s rootless user namespace. The firewall
+setup process enters the container’s private network namespace and installs
+nftables rules there. Qwen starts via ordinary `podman exec` after setup exits
+successfully.
 
-The launcher attempts to remove its named container after the workload exits,
-fails, or is canceled. Podman owns the pasta/runtime processes and namespace
-teardown. Abrupt termination such as `SIGKILL` bypasses the launcher's cleanup.
+The launcher attempts to remove the container after the workload exits, fails,
+or is canceled. Abrupt termination such as
+`SIGKILL` bypasses the launcher’s cleanup.
 
 The project, shared launcher cache, and shared launcher Qwen state are writable. The
 project's root `.git` directory or file, selected host Qwen configuration,
@@ -329,10 +332,8 @@ servers, checks filesystem/privilege isolation, and verifies explicit
 IPv4/IPv6 localnet TCP/UDP-port exceptions. It also verifies the preserved
 working directory, read-only Git metadata and host settings, writable session
 state, independent credential replacement, and persistent isolated caches. It
-uses a test executable inside the container and does not download Qwen, build an
-image, or exercise a complete Qwen conversation. Test-only IPv4/IPv6 mappings
-reach host-loopback servers through private addresses, avoiding dependence on
-the host's LAN addressing or a global IPv6 route:
+uses a test executable inside the container. Each address-family test needs a
+non-loopback address on the host.
 
 ```sh
 POMPON_PODMAN_INTEGRATION=1 go test -run '^TestPodmanIntegration$' -v .

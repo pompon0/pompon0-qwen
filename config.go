@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 // Config holds host paths and tools used to build sandbox mounts and environment.
 type Config struct {
 	Localnet         []netip.AddrPort // Explicit TCP/UDP exceptions to fixed non-public blocks, resolved at startup.
+	Hosts            hostEntries      // Resolved endpoints for the sandbox hosts file.
 	Project          string           // Repository mounted at the same absolute path; root .git is read-only.
 	WorkingDirectory string           // Host working directory, a subdirectory of Project.
 	// Home is the resolved host home directory; it is not mounted as a whole.
@@ -83,8 +85,12 @@ func discoverConfig(ctx context.Context, localnet Localnet) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	c.Localnet, err = localnet.Resolve(ctx)
+	c.Hosts = make(hostEntries)
+	c.Localnet, err = localnet.resolve(ctx, net.DefaultResolver, c.Hosts)
 	if err != nil {
+		return c, err
+	}
+	if err := c.Hosts.resolveWorkload(ctx, os.Getenv("OPENAI_BASE_URL")); err != nil {
 		return c, err
 	}
 	// Share Qwen runtime state across launcher executions and repositories.

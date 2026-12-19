@@ -1,0 +1,7 @@
+127.0.0.1 localhost
+::1 localhost
+{{- range $name, $addresses := .Hosts }}
+{{- range $addresses }}
+{{ . }} {{ $name }}
+{{- end }}
+{{- end }}

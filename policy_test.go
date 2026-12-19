@@ -16,7 +16,7 @@ func TestFirewallRejectsInvalidPolicy(t *testing.T) {
 		`{"Localnet":["192.168.1.50:0"]}`,
 		`{"Localnet":["[fe80::1%eth0]:8000"]}`,
 	} {
-		if err := installFirewall(strings.NewReader(input)); err == nil {
+		if _, err := readNetworkPolicy(strings.NewReader(input)); err == nil {
 			t.Fatalf("accepted invalid firewall input %q", input)
 		}
 	}

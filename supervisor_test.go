@@ -25,22 +25,24 @@ func fakePodman(t *testing.T) (Tools, string) {
 	const script = `#!/bin/bash
 set -eu
 fixture_dir="${0%/*}"
-printf '%s\n' "$*" >> "$fixture_dir/calls"
-[[ $1 == --remote=false ]]
-shift
+[[ $XDG_RUNTIME_DIR == "$fixture_dir/podman-state" ]]
+[[ $PODMAN_NO_PAUSE_PROCESS == 1 ]]
+[[ $1 == --remote=false && $2 == --runtime=crun && $3 == --cgroup-manager=cgroupfs && $4 == --storage-driver=vfs ]]
+[[ $5 == --root && $6 == "$XDG_RUNTIME_DIR/storage" && $7 == --runroot && $8 == "$XDG_RUNTIME_DIR/runroot" ]]
+[[ $9 == --tmpdir && ${10} == "$XDG_RUNTIME_DIR/libpod/tmp" ]]
+shift 10
 case "$1" in
  info) if [[ -f "$fixture_dir/rootful" ]]; then echo false; else echo true; fi ;;
  run) echo test-container ;;
+ inspect) echo 123 ;;
+ unshare)
+  cat > "$fixture_dir/rules"
+  if [[ -f "$fixture_dir/fail-network" ]]; then echo setup-failed >&2; exit 7; fi ;;
  exec)
   shift
-  if [[ $1 == --privileged ]]; then
-   cat > "$fixture_dir/rules"
-   if [[ -f "$fixture_dir/fail-firewall" ]]; then echo setup-failed >&2; exit 7; fi
-  else
-   while [[ $1 == --* ]]; do shift; done
-   shift
-   exec "$@"
-  fi ;;
+  while [[ $1 == --* ]]; do shift; done
+  shift
+  exec "$@" ;;
  rm) touch "$fixture_dir/removed" ;;
  *) exit 9 ;;
 esac
@@ -51,26 +53,20 @@ esac
 	return Tools{Podman: executable, Node: "/usr/bin/node", NPM: "/usr/bin/npm"}, directory
 }
 
-func testPlan(workload ...string) SandboxPlan {
-	return SandboxPlan{Name: "test-sandbox", RunArguments: []string{"run", "--name", "test-sandbox"}, Workload: workload}
+func testPlan(directory string, workload ...string) SandboxPlan {
+	return SandboxPlan{PodmanDirectory: filepath.Join(directory, "podman-state"), Name: "test-sandbox", RunArguments: []string{"run", "--name", "test-sandbox"}, Workload: workload}
 }
 
 func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "/another/runtime")
 	tools, directory := fakePodman(t)
 	policy := newNetworkPolicy([]netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:11434"), netip.MustParseAddrPort("[fd12::50]:8000")})
-	err := testPlan("/bin/bash", "-c", "test -f '"+filepath.Join(directory, "rules")+"'; exit 23").Run(t.Context(), tools, policy)
+	err := testPlan(directory, "/bin/bash", "-c", "test -f '"+filepath.Join(directory, "rules")+"' || exit 99; exit 23").Run(t.Context(), tools, policy)
 	if code, ok := errors.AsType[codeError](err); !ok || code.exitCode() != 23 {
 		t.Fatalf("expected workload status 23, got %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(directory, "removed")); err != nil {
 		t.Fatal("container was not removed", err)
-	}
-	calls, err := os.ReadFile(filepath.Join(directory, "calls"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(calls), "exec --privileged --user=0:0 --interactive test-sandbox "+sandboxLauncherPath+" "+string(ModeFirewallSetup)) {
-		t.Fatalf("missing trusted firewall setup: %s", calls)
 	}
 	data, err := os.ReadFile(filepath.Join(directory, "rules"))
 	if err != nil {
@@ -87,12 +83,12 @@ func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
 
 func TestPodmanSetupFailureDoesNotLaunchWorkload(t *testing.T) {
 	tools, directory := fakePodman(t)
-	if err := os.WriteFile(filepath.Join(directory, "fail-firewall"), []byte("fail"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(directory, "fail-network"), []byte("fail"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	marker := filepath.Join(directory, "workload")
-	err := testPlan("/usr/bin/touch", marker).Run(t.Context(), tools, NetworkPolicy{})
-	if err == nil || !strings.Contains(err.Error(), "install sandbox firewall") {
+	err := testPlan(directory, "/usr/bin/touch", marker).Run(t.Context(), tools, NetworkPolicy{})
+	if err == nil || !strings.Contains(err.Error(), "network setup") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
@@ -123,7 +119,7 @@ func TestPodmanCancellationRemovesContainer(t *testing.T) {
 					cancel()
 					return nil
 				})
-				return testPlan("/bin/bash", "-c", test.prefix+"echo $$ > '"+pidPath+"'; exec sleep 30").Run(ctx, tools, NetworkPolicy{})
+				return testPlan(directory, "/bin/bash", "-c", test.prefix+"echo $$ > '"+pidPath+"'; exec sleep 30").Run(ctx, tools, NetworkPolicy{})
 			})
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("unexpected cancellation: %v", err)
@@ -157,7 +153,7 @@ func TestPodmanWorkloadExitStatus(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			tools, directory := fakePodman(t)
-			err := testPlan("/bin/bash", "-c", test.command).Run(t.Context(), tools, NetworkPolicy{})
+			err := testPlan(directory, "/bin/bash", "-c", test.command).Run(t.Context(), tools, NetworkPolicy{})
 			if _, err := os.Stat(filepath.Join(directory, "removed")); err != nil {
 				t.Fatal("container was not removed", err)
 			}

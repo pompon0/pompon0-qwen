@@ -187,13 +187,15 @@ func TestHealthCheckProbeParsesFlags(t *testing.T) {
 }
 
 func TestFirewallSetupParsing(t *testing.T) {
-	args, err := parseArgs([]string{string(ModeFirewallSetup)})
-	if err != nil || args.Mode != ModeFirewallSetup {
+	args, err := parseArgs([]string{string(ModeNetworkSetup), "123"})
+	if err != nil || args.Mode != ModeNetworkSetup {
 		t.Fatalf("firewall setup dispatch: %+v, %v", args, err)
 	}
 	for _, arguments := range [][]string{
-		{string(ModeFirewallSetup), "extra"},
-		{string(ModeFirewallSetup), "--", "extra"},
+		{string(ModeNetworkSetup)},
+		{string(ModeNetworkSetup), "0"},
+		{string(ModeNetworkSetup), "extra"},
+		{string(ModeNetworkSetup), "--", "extra"},
 	} {
 		if _, err := parseArgs(arguments); err == nil {
 			t.Fatalf("accepted invalid setup arguments: %v", arguments)

@@ -99,7 +99,8 @@ func TestLocalnetDNSResolution(t *testing.T) {
 		if err := localnet.Set("local.test:8000,local.test:9000,192.168.1.50:8000"); err != nil {
 			return err
 		}
-		resolved, err := localnet.resolve(ctx, resolver)
+		hosts := make(hostEntries)
+		resolved, err := localnet.resolve(ctx, resolver, hosts)
 		if err != nil {
 			return err
 		}
@@ -108,6 +109,9 @@ func TestLocalnetDNSResolution(t *testing.T) {
 			return fmt.Errorf("unexpected resolved endpoints: %+v", resolved)
 		}
 		for _, address := range wantAddresses {
+			if !slices.Contains(hosts["local.test"], address) {
+				return fmt.Errorf("missing hosts entry for local.test at %s", address)
+			}
 			for _, port := range []uint16{8000, 9000} {
 				if !slices.Contains(resolved, netip.AddrPortFrom(address, port)) {
 					return fmt.Errorf("missing resolved destination %s:%d", address, port)
@@ -117,14 +121,14 @@ func TestLocalnetDNSResolution(t *testing.T) {
 		if err := localnet.Set("local.test:8000,missing.test:9000"); err != nil {
 			return err
 		}
-		failed, err := localnet.resolve(ctx, resolver)
+		failed, err := localnet.resolve(ctx, resolver, make(hostEntries))
 		if err == nil || len(failed) != 0 {
 			return fmt.Errorf("failed DNS lookup must discard the entire whitelist: %+v, %v", failed, err)
 		}
 		if err := localnet.Set("local.test:8000,z\ninvalid.test:9000"); err != nil {
 			return fmt.Errorf("hostname validation must be left to the resolver: %w", err)
 		}
-		failed, err = localnet.resolve(ctx, resolver)
+		failed, err = localnet.resolve(ctx, resolver, make(hostEntries))
 		if err == nil || len(failed) != 0 {
 			return fmt.Errorf("invalid hostname must fail resolution without a partial whitelist: %+v, %v", failed, err)
 		}

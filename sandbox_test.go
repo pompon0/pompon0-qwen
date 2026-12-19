@@ -14,7 +14,7 @@ func TestPodmanPlan(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(config.Home, ".qwen"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(config.Home, ".qwen", "settings.json"), []byte("{}"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(config.Home, ".qwen/settings.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, mode := range []Mode{ModeQwen, ModeHealthCheck} {
@@ -22,23 +22,15 @@ func TestPodmanPlan(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, flag := range []string{"--rootfs", "--read-only", "--cap-drop=all", "--security-opt=no-new-privileges", "--userns=host", "--http-proxy=false"} {
+		for _, flag := range []string{"--rootfs", "--read-only", "--cgroups=disabled", "--cap-drop=all", "--security-opt=no-new-privileges", "--userns=keep-id", "--http-proxy=false", pastaNetwork, "--device=/dev/net/tun:/dev/net/tun:rw", "--no-hosts"} {
 			if !slices.Contains(plan.RunArguments, flag) {
 				t.Errorf("missing %s", flag)
 			}
 		}
 		for _, argument := range plan.RunArguments {
-			if argument == "--dns=none" {
-				t.Fatal("Podman must generate resolver configuration")
-			}
 			if strings.Contains(argument, "--ipv4-only") || strings.Contains(argument, "--ipv6-only") {
 				t.Fatal("sandbox must allow both IP families")
 			}
-		}
-		if !slices.ContainsFunc(plan.RunArguments, func(argument string) bool {
-			return strings.HasPrefix(argument, "--network=pasta:") && strings.Contains(argument, ",--dns-forward,169.254.1.1")
-		}) {
-			t.Fatal("pasta must forward DNS to the host resolver")
 		}
 		if !containsSequence(plan.RunArguments, []string{"--", "/run-dir/rootfs", "/usr/bin/sleep", "infinity"}) {
 			t.Fatal("container must start only trusted sleep")
@@ -67,7 +59,7 @@ func TestPodmanPlan(t *testing.T) {
 		if !slices.Contains(mounts[filepath.Join(config.Project, ".git")], "src="+filepath.Join(config.Project, ".git")) {
 			t.Fatal("repository metadata must be mounted from the project")
 		}
-		for _, target := range []string{"/usr", filepath.Join(config.Project, ".git"), filepath.Join(config.Home, ".qwen/settings.json")} {
+		for _, target := range []string{"/usr", "/etc/resolv.conf", filepath.Join(config.Project, ".git"), filepath.Join(config.Home, ".qwen/settings.json")} {
 			if !slices.Contains(mounts[target], "ro=true") {
 				t.Errorf("%s must be read-only", target)
 			}
@@ -103,10 +95,25 @@ func TestPodmanPlan(t *testing.T) {
 
 func TestMinimalRootfs(t *testing.T) {
 	directory := t.TempDir()
-	if err := writeRunFiles(directory, "/host/home", ModeQwen); err != nil {
+	if err := writeRunFiles(directory, "/host/home", ModeQwen, hostEntries{}); err != nil {
 		t.Fatal(err)
 	}
 	root := filepath.Join(directory, "rootfs")
+	for _, name := range []string{
+		"rootfs/etc/hosts",
+		"rootfs/etc/hostname",
+		"rootfs/etc/passwd",
+		"rootfs/etc/group",
+		"resolv.conf",
+	} {
+		path := filepath.Join(directory, name)
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("expected generated file %s: %v", path, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "etc/nsswitch.conf")); !os.IsNotExist(err) {
+		t.Fatalf("expected the sandbox to use libc's default lookup order: %v", err)
+	}
 	for _, name := range []string{"bin", "lib", "lib64"} {
 		target, err := os.Readlink(filepath.Join(root, name))
 		if err != nil || !strings.HasPrefix(target, "usr/") {
@@ -124,13 +131,13 @@ func TestMinimalRootfs(t *testing.T) {
 
 func TestHealthCheckCreatesHostCanary(t *testing.T) {
 	directory := t.TempDir()
-	if err := writeRunFiles(directory, "/host/home", ModeHealthCheck); err != nil {
+	if err := writeRunFiles(directory, "/host/home", ModeHealthCheck, hostEntries{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(directory, "host-canary")); err != nil {
-		t.Fatal("diagnostics require an existing host canary", err)
+		t.Fatalf("diagnostics require a host canary: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(directory, "rootfs", "host-canary")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(directory, "rootfs/host-canary")); !os.IsNotExist(err) {
 		t.Fatalf("host canary must stay outside the rootfs: %v", err)
 	}
 }

@@ -16,42 +16,44 @@ import (
 const controlTimeout = 30 * time.Second
 const shutdownTimeout = 3 * time.Second
 
-// Podman owns namespaces, networking, mount setup, and container processes. The
-// launcher only orders its commands: trusted idle container, firewall, then Qwen.
-func (plan SandboxPlan) Run(ctx context.Context, tools Tools, policy NetworkPolicy) (err error) {
-	var setup bytes.Buffer
-	if err := json.NewEncoder(&setup).Encode(policy); err != nil {
-		return fmt.Errorf("encode firewall policy: %w", err)
+// Run starts the sandbox workload after installing its network policy.
+func (plan SandboxPlan) Run(ctx context.Context, tools Tools, policy NetworkPolicy) error {
+	podman := podmanRun{executable: tools.Podman, directory: plan.PodmanDirectory}
+	if err := os.Mkdir(podman.directory, 0o700); err != nil {
+		return fmt.Errorf("Mkdir(private Podman directory): %w", err)
 	}
 	// Verify that podman supports rootless mode.
-	rootless, err := tools.RunPodman(ctx, strings.NewReader(""), "info", "--format", "{{.Host.Security.Rootless}}")
+	rootless, err := podman.run(ctx, strings.NewReader(""), "info", "--format", "{{.Host.Security.Rootless}}")
 	if err != nil {
 		return err
 	}
 	if rootless != "true" {
 		return errors.New("Podman must use a local rootless engine")
 	}
+	return plan.runContainer(ctx, podman, policy)
+}
+
+func (plan SandboxPlan) runContainer(ctx context.Context, podman podmanRun, policy NetworkPolicy) (err error) {
 	// Cleanup also covers partial create/setup failures. Killing an attached
 	// Podman CLI alone does not guarantee that its container has stopped.
 	defer func() {
-		// RunPodman supplies the timeout; cleanup must outlive cancellation.
-		if _, cleanupErr := tools.RunPodman(context.WithoutCancel(ctx), strings.NewReader(""), "rm", "--force", "--ignore", "--time", "3", string(plan.Name)); cleanupErr != nil {
+		// Cleanup must outlive cancellation.
+		if _, cleanupErr := podman.run(context.WithoutCancel(ctx), strings.NewReader(""), "rm", "--force", "--ignore", "--time", "3", string(plan.Name)); cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("remove sandbox container: %w", cleanupErr))
 		}
 	}()
 	// Spawn the rootless pod.
-	if _, err := tools.RunPodman(ctx, strings.NewReader(""), plan.RunArguments...); err != nil {
+	if _, err := podman.run(ctx, strings.NewReader(""), plan.RunArguments...); err != nil {
 		return err
 	}
-	// Only this trusted host executable receives setup privileges, before any
-	// Qwen/project code runs. Normal exec inherits the container's dropped caps.
-	if _, err := tools.RunPodman(ctx, &setup, "exec", "--privileged", "--user=0:0", "--interactive", string(plan.Name), sandboxLauncherPath, string(ModeFirewallSetup)); err != nil {
-		return fmt.Errorf("install sandbox firewall: %w", err)
+	// Only the trusted setup process needs privileges inside the container.
+	if err := plan.installFirewall(ctx, podman, policy); err != nil {
+		return err
 	}
-	args := append([]string{"--remote=false", "exec"}, interactiveArguments()...)
+	args := append([]string{"exec"}, interactiveArguments()...)
 	args = append(args, string(plan.Name))
 	args = append(args, plan.Workload...)
-	cmd := exec.CommandContext(ctx, tools.Podman, args...)
+	cmd := podman.command(ctx, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	// Allow graceful shutdown on cancellation, then force termination after the
 	// grace period. Run waits for the CLI to be reaped before container cleanup.
@@ -70,6 +72,30 @@ func (plan SandboxPlan) Run(ctx context.Context, tools Tools, policy NetworkPoli
 			return codeError(exited.ExitCode())
 		}
 		return fmt.Errorf("run Podman workload: %w", err)
+	}
+	return nil
+}
+
+func (plan SandboxPlan) installFirewall(ctx context.Context, podman podmanRun, policy NetworkPolicy) error {
+	var input bytes.Buffer
+	if err := json.NewEncoder(&input).Encode(policy); err != nil {
+		return fmt.Errorf("encode firewall policy: %w", err)
+	}
+	// The rootless Podman user namespace can administer the container's
+	// network namespace even when keep-id leaves UID 0 unmapped inside it.
+	pid, err := podman.run(ctx, strings.NewReader(""), "inspect", "--format", "{{.State.Pid}}", string(plan.Name))
+	if err != nil {
+		return err
+	}
+	if _, err := parseContainerPID(pid); err != nil {
+		return err
+	}
+	launcher, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("Executable(): %w", err)
+	}
+	if _, err := podman.run(ctx, &input, "unshare", launcher, string(ModeNetworkSetup), pid); err != nil {
+		return fmt.Errorf("network setup: %w", err)
 	}
 	return nil
 }

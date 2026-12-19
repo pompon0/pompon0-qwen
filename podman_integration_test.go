@@ -23,9 +23,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// Podman executes the mounted test binary as the trusted firewall helper.
+	// Podman executes the mounted test binary as the trusted network setup.
 	// Use the production entry point before Go's test flag parser runs.
-	if len(os.Args) > 1 && os.Args[1] == string(ModeFirewallSetup) {
+	if len(os.Args) > 1 && os.Args[1] == string(ModeNetworkSetup) {
 		main()
 		return
 	}
@@ -41,18 +41,16 @@ func TestPodmanIntegration(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name, network string
-		bind, target  netip.Addr
-		pastaOptions  string
+		ipv4          bool
 	}{
-		{name: "IPv4", network: "tcp4", bind: netip.MustParseAddr("127.0.0.1"), target: netip.MustParseAddr("10.0.57.1"),
-			pastaOptions: ",--map-host-loopback,10.0.57.1"},
-		{name: "IPv6", network: "tcp6", bind: netip.IPv6Loopback(), target: netip.MustParseAddr("fd00:57::1"),
-			pastaOptions: ",--map-host-loopback,fd00:57::1"},
+		{name: "IPv4", network: "tcp4", ipv4: true},
+		{name: "IPv6", network: "tcp6"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			bind := integrationAddress(t, test.ipv4)
 			server := func() *httptest.Server {
 				t.Helper()
-				listener, err := net.Listen(test.network, net.JoinHostPort(test.bind.String(), "0"))
+				listener, err := net.Listen(test.network, net.JoinHostPort(bind.String(), "0"))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -64,11 +62,11 @@ func TestPodmanIntegration(t *testing.T) {
 				return result
 			}
 			model, other := server(), server()
-			modelAddress := netip.AddrPortFrom(test.target, netip.MustParseAddrPort(model.Listener.Addr().String()).Port())
-			deniedAddress := netip.AddrPortFrom(test.target, netip.MustParseAddrPort(other.Listener.Addr().String()).Port())
+			modelAddress := netip.MustParseAddrPort(model.Listener.Addr().String())
+			deniedAddress := netip.MustParseAddrPort(other.Listener.Addr().String())
 			directory := t.TempDir()
 			root := filepath.Join(directory, "run")
-			config := Config{Project: filepath.Join(directory, "project"), Home: filepath.Join(directory, "home"), WorkingDirectory: filepath.Join(directory, "project", "nested"), Tools: Tools{Podman: "/usr/bin/podman", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
+			config := Config{Project: filepath.Join(directory, "project"), Home: filepath.Join(directory, "home"), WorkingDirectory: filepath.Join(directory, "project/nested"), Tools: Tools{Podman: "/usr/bin/podman", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
 			for _, path := range []string{filepath.Join(config.Project, ".git"), config.WorkingDirectory, filepath.Join(config.Home, ".qwen"), filepath.Join(config.cacheDir(), "npm"), config.stateDir(), root} {
 				if err := os.MkdirAll(path, 0o700); err != nil {
 					t.Fatal(err)
@@ -84,6 +82,8 @@ func TestPodmanIntegration(t *testing.T) {
 			}
 			probeEnvironment := map[string]string{
 				"POMPON_PODMAN_PROBE": "1",
+				"POMPON_TEST_UID":     strconv.Itoa(os.Getuid()),
+				"POMPON_TEST_GID":     strconv.Itoa(os.Getgid()),
 				"POMPON_TEST_PROJECT": config.Project,
 				"POMPON_TEST_CWD":     config.WorkingDirectory,
 				"POMPON_TEST_MODEL":   modelAddress.String(),
@@ -98,7 +98,8 @@ func TestPodmanIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := writeRunFiles(root, config.Home, ModeHealthCheck); err != nil {
+			config.Hosts = hostEntries{"model.sandbox.test": {bind}}
+			if err := writeRunFiles(root, config.Home, ModeHealthCheck, config.Hosts); err != nil {
 				t.Fatal(err)
 			}
 			plan, err := buildSandbox(config, Args{Mode: ModeHealthCheck}, root)
@@ -109,24 +110,16 @@ func TestPodmanIntegration(t *testing.T) {
 				plan.RunArguments = slices.Insert(plan.RunArguments, 1, "--env", key+"="+value)
 			}
 			plan.Workload = []string{sandboxLauncherPath, "-test.run=^TestPodmanProbe$", "-test.v"}
-			// Test-only mappings reach host loopback through private addresses,
-			// exercising non-public blocks without depending on the host's LAN IP.
-			if test.pastaOptions != "" {
-				for i, argument := range plan.RunArguments {
-					if strings.HasPrefix(argument, "--network=pasta:") {
-						plan.RunArguments[i] += test.pastaOptions
-					}
-				}
-			}
 			policy := newNetworkPolicy(config.Localnet)
 			// Overlapping IPv4 and IPv6 ranges must remain valid policy inputs.
-			policy.Blocked = append(slices.Clone(policy.Blocked), netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("fd00::/8"))
+			policy.Blocked = append(slices.Clone(policy.Blocked), netip.PrefixFrom(bind, bind.BitLen()),
+				netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("fd00::/8"))
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			if err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
 				// Listen on the same allowed and denied ports for both protocols.
 				for _, address := range []netip.AddrPort{modelAddress, deniedAddress} {
-					connection, err := net.ListenPacket(strings.Replace(test.network, "tcp", "udp", 1), net.JoinHostPort(test.bind.String(), strconv.Itoa(int(address.Port()))))
+					connection, err := net.ListenPacket(strings.Replace(test.network, "tcp", "udp", 1), address.String())
 					if err != nil {
 						return fmt.Errorf("listen on UDP test port: %w", err)
 					}
@@ -165,16 +158,54 @@ func TestPodmanIntegration(t *testing.T) {
 					t.Fatalf("cache writes did not persist on host: %q, %v", data, err)
 				}
 			}
-			if err := exec.CommandContext(ctx, config.Tools.Podman, "--remote=false", "container", "exists", string(plan.Name)).Run(); err == nil {
-				t.Fatal("sandbox container was left running")
+			podman := podmanRun{executable: config.Tools.Podman, directory: plan.PodmanDirectory}
+			err = podman.command(ctx, "container", "exists", string(plan.Name)).Run()
+			if exited, ok := errors.AsType[*exec.ExitError](err); !ok || exited.ExitCode() != 1 {
+				t.Fatalf("expected sandbox container to be absent, got %v", err)
 			}
 		})
 	}
 }
 
+func integrationAddress(t *testing.T, ipv4 bool) netip.Addr {
+	t.Helper()
+	for _, address := range integrationAddresses(t) {
+		if address.Is4() == ipv4 {
+			return address
+		}
+	}
+	t.Skip("host has no non-loopback unicast address for this family")
+	return netip.Addr{}
+}
+
+func integrationAddresses(t *testing.T) []netip.Addr {
+	t.Helper()
+	addresses, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ipv4, ipv6 netip.Addr
+	for _, address := range addresses {
+		prefix, err := netip.ParsePrefix(address.String())
+		if err != nil || !prefix.Addr().IsGlobalUnicast() {
+			continue
+		}
+		if prefix.Addr().Is4() && !ipv4.IsValid() {
+			ipv4 = prefix.Addr()
+		}
+		if prefix.Addr().Is6() && !ipv6.IsValid() {
+			ipv6 = prefix.Addr()
+		}
+	}
+	return slices.DeleteFunc([]netip.Addr{ipv4, ipv6}, func(address netip.Addr) bool { return !address.IsValid() })
+}
+
 func TestPodmanProbe(t *testing.T) {
 	if os.Getenv("POMPON_PODMAN_PROBE") != "1" {
 		t.Skip("only executed inside the integration sandbox")
+	}
+	if strconv.Itoa(os.Getuid()) != os.Getenv("POMPON_TEST_UID") || strconv.Itoa(os.Getgid()) != os.Getenv("POMPON_TEST_GID") {
+		t.Fatalf("sandbox did not preserve the caller's UID:GID, got %d:%d", os.Getuid(), os.Getgid())
 	}
 	status, err := os.Open("/proc/self/status")
 	if err != nil {
@@ -185,10 +216,19 @@ func TestPodmanProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyNoUserNamespaces(t.Context()); err != nil {
+	if err := verifyChildUserNamespace(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var filesystem unix.Statfs_t
+	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open passed-through TUN device: %v", err)
+	}
+	info, err := tun.Stat()
+	_ = tun.Close()
+	if err != nil || info.Mode()&os.ModeCharDevice == 0 {
+		t.Fatalf("TUN device is not a character device: %v", err)
+	}
 	if err := unix.Statfs("/usr", &filesystem); err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +256,7 @@ func TestPodmanProbe(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings := filepath.Join(os.Getenv("HOME"), ".qwen", "settings.json")
+	settings := filepath.Join(os.Getenv("HOME"), ".qwen/settings.json")
 	if data, err := os.ReadFile(settings); err != nil || string(data) != "host data" {
 		t.Fatalf("host Qwen settings are not shared: %q, %v", data, err)
 	}
@@ -250,7 +290,7 @@ func TestPodmanProbe(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), "host-secret")); !os.IsNotExist(err) {
 		t.Fatalf("unrelated host home file exposed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".cache", "manual-cache")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".cache/manual-cache")); !os.IsNotExist(err) {
 		t.Fatalf("manual host cache exposed: %v", err)
 	}
 	for _, cache := range []string{os.Getenv("NPM_CONFIG_CACHE"), filepath.Join(os.Getenv("HOME"), ".cache/go-build")} {
@@ -264,25 +304,9 @@ func TestPodmanProbe(t *testing.T) {
 	if _, err := os.Stat(os.Getenv("POMPON_TEST_CANARY")); !os.IsNotExist(err) {
 		t.Fatal("host-only path was exposed", err)
 	}
-	// Exercise DNS over both transports after installing the firewall, including
-	// pasta's translation to a host loopback resolver when configured there.
-	for _, protocol := range []string{"udp", "tcp"} {
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, address string) (net.Conn, error) {
-			var dialer net.Dialer
-			return dialer.DialContext(ctx, protocol, address)
-		}}
-		addresses, err := resolver.LookupNetIP(ctx, "ip4", "example.com.")
-		cancel()
-		if err != nil || len(addresses) == 0 {
-			t.Fatalf("DNS over %s through pasta failed: %v", protocol, err)
-		}
-	}
-	if err := probeTCP(t.Context(), netip.AddrPortFrom(pastaDNS.Addr(), 80)); !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EHOSTUNREACH) && !errors.Is(err, unix.ENETUNREACH) {
-		t.Fatalf("non-DNS port on the DNS forwarder was not explicitly rejected: %v", err)
-	}
 	client := http.Client{Timeout: 3 * time.Second}
-	response, err := client.Get("http://" + os.Getenv("POMPON_TEST_MODEL"))
+	model := netip.MustParseAddrPort(os.Getenv("POMPON_TEST_MODEL"))
+	response, err := client.Get("http://" + net.JoinHostPort("model.sandbox.test", strconv.Itoa(int(model.Port()))))
 	if err != nil {
 		t.Fatal("selected model endpoint was blocked", err)
 	}

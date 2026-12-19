@@ -43,10 +43,30 @@ func (v QwenVersion) String() string {
 
 func (QwenVersion) Type() string { return "version" }
 
-func (t Tools) RunPodman(ctx context.Context, input io.Reader, args ...string) (string, error) {
+// podmanRun keeps every command for a sandbox in the same private store.
+type podmanRun struct {
+	executable string
+	directory  string
+}
+
+func (p podmanRun) command(ctx context.Context, args ...string) *exec.Cmd {
+	options := []string{
+		"--remote=false", "--runtime=crun", "--cgroup-manager=cgroupfs", "--storage-driver=vfs",
+		"--root", filepath.Join(p.directory, "storage"),
+		"--runroot", filepath.Join(p.directory, "runroot"),
+		"--tmpdir", filepath.Join(p.directory, "libpod/tmp"),
+	}
+	cmd := exec.CommandContext(ctx, p.executable, append(options, args...)...)
+	// Override the caller's runtime directory and avoid leaving a Podman
+	// pause process behind after removing this run's store.
+	cmd.Env = append(cmd.Environ(), "XDG_RUNTIME_DIR="+p.directory, "PODMAN_NO_PAUSE_PROCESS=1")
+	return cmd
+}
+
+func (p podmanRun) run(ctx context.Context, input io.Reader, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, t.Podman, append([]string{"--remote=false"}, args...)...)
+	cmd := p.command(ctx, args...)
 	cmd.Stdin = input
 	var output, diagnostics bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &diagnostics

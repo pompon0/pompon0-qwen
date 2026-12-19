@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"embed"
 	"encoding/csv"
 	"fmt"
 	"maps"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"text/template"
 
 	"golang.org/x/sys/unix"
 )
@@ -17,12 +20,43 @@ import (
 type containerName string
 
 type SandboxPlan struct {
-	Name         containerName
-	RunArguments []string
-	Workload     []string
+	PodmanDirectory string
+	Name            containerName
+	RunArguments    []string
+	Workload        []string
 }
 
-// runSandbox resolves explicit localnet entries before starting any workload.
+// Use distinct guest IPs so a localnet host address remains reachable.
+// Override Podman's automatic DNS and host aliases with the guest's own addresses,
+// which route locally, and suppress advertised resolvers and search domains.
+const pastaNetwork = "--network=pasta:-a,10.0.2.100,-n,24,-g,10.0.2.2,-a,fd00:2::100,-g,fd00:2::2," +
+	"--no-map-gw,--dns-forward,10.0.2.100,--map-guest-addr,fd00:2::100,--dns,none,--search,none," +
+	"-t,none,-u,none,-T,none,-U,none"
+
+//go:embed templates/*.tmpl
+var sandboxTemplateFiles embed.FS
+
+var sandboxTemplates = template.Must(template.ParseFS(sandboxTemplateFiles, "templates/*.tmpl"))
+
+type sandboxFileData struct {
+	Home  string
+	UID   int
+	GID   int
+	Hosts hostEntries
+}
+
+func writeSandboxFile(path string, data sandboxFileData) error {
+	var content bytes.Buffer
+	if err := sandboxTemplates.ExecuteTemplate(&content, filepath.Base(path)+".tmpl", data); err != nil {
+		return fmt.Errorf("render %s: %w", path, err)
+	}
+	if err := os.WriteFile(path, content.Bytes(), 0o600); err != nil {
+		return fmt.Errorf("WriteFile(%s): %w", path, err)
+	}
+	return nil
+}
+
+// runSandbox resolves endpoint names before starting any workload.
 // The launcher owns its /tmp run directory and removes it after
 // supervision ends; shared Qwen state and caches survive the run.
 func runSandbox(ctx context.Context, invocation Args) error {
@@ -39,7 +73,7 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	if err := prepareQwenState(config.Home, config.stateDir()); err != nil {
 		return err
 	}
-	if err := writeRunFiles(runDir, config.Home, invocation.Mode); err != nil {
+	if err := writeRunFiles(runDir, config.Home, invocation.Mode, config.Hosts); err != nil {
 		return err
 	}
 	plan, err := buildSandbox(config, invocation, runDir)
@@ -52,16 +86,13 @@ func runSandbox(ctx context.Context, invocation Args) error {
 func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, error) {
 	name := containerName("qwen-box-" + strings.ToLower(rand.Text()))
 	args := []string{
-		"run", "--detach", "--rm", "--name", string(name), "--rootfs", "--read-only",
+		"run", "--detach", "--rm", "--name", string(name), "--rootfs", "--read-only", "--cgroups=disabled",
 		"--cap-drop=all", "--security-opt=no-new-privileges", "--security-opt=label=disable",
-		// Rootless Podman's namespace root maps to the invoking host user. A single
-		// UID/GID mapping suffices: the rootfs has no image or other user accounts.
-		"--userns=host", "--user=0:0", "--pid=private", "--ipc=private", "--uts=private",
-		// Separate guest addresses prevent host model servers being shadowed by
-		// pasta's default of copying the host's own addresses into the container.
-		// Podman generates resolv.conf with this forwarder and host search domains.
-		"--network=pasta:-a,10.0.2.100,-n,24,-g,10.0.2.2,-a,fd00:2::100,-g,fd00:2::2,--no-map-gw,--dns-forward," + pastaDNS.Addr().String(),
-		"--no-hosts", "--http-proxy=false", "--log-driver=none", "--init",
+		// Keep the caller's nonzero identity so Linux permits a single-ID map
+		// in a child user namespace without granting the workload capabilities.
+		"--userns=keep-id", "--pid=private", "--ipc=private", "--uts=private",
+		fmt.Sprintf("--sysctl=net.ipv4.ping_group_range=%d %d", os.Getgid(), os.Getgid()),
+		pastaNetwork, "--device=/dev/net/tun:/dev/net/tun:rw", "--no-hosts", "--http-proxy=false", "--log-driver=none", "--init",
 		"--tmpfs=/tmp:rw,nosuid,nodev", "--tmpfs=/run:rw,nosuid,nodev",
 		"--workdir", config.WorkingDirectory,
 	}
@@ -71,6 +102,7 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	}
 	mounts := []mountSpec{
 		{"/usr", "/usr", false},
+		{filepath.Join(runDir, "resolv.conf"), "/etc/resolv.conf", false},
 		{config.Project, config.Project, true},
 		// Give every tool a shared launcher-only cache at the conventional path.
 		{config.cacheDir(), filepath.Join(config.Home, ".cache"), true},
@@ -96,13 +128,12 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 		args = append(args, "--mount", bindMount(mount.source, mount.target, mount.writable))
 	}
 	// Share only the /etc inputs needed by host tools:
-	//   - nsswitch.conf selects libc's hostname and user lookup sources.
 	//   - ssl/certs and ca-certificates provide host CA trust material for TLS.
 	// Keep them read-only to protect lookup configuration and certificate trust.
 	// Mounting all of /etc would also expose unrelated host configuration and
 	// potentially secrets; read-only mounts do not prevent reads. DNS, hosts,
 	// and user/group files are generated separately for the sandbox.
-	for _, path := range []string{"/etc/nsswitch.conf", "/etc/ssl/certs", "/etc/ca-certificates"} {
+	for _, path := range []string{"/etc/ssl/certs", "/etc/ca-certificates"} {
 		if _, err := os.Stat(path); err == nil {
 			args = append(args, "--mount", bindMount(path, path, false))
 		} else if !os.IsNotExist(err) {
@@ -135,7 +166,7 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	// the supervisor installs the firewall before starting Qwen via podman exec,
 	// then removes the container after Qwen exits.
 	args = append(args, "--", filepath.Join(runDir, "rootfs"), "/usr/bin/sleep", "infinity")
-	return SandboxPlan{Name: name, RunArguments: args, Workload: workload}, nil
+	return SandboxPlan{PodmanDirectory: filepath.Join(runDir, "podman"), Name: name, RunArguments: args, Workload: workload}, nil
 }
 
 func bindMount(source, target string, writable bool) string {
@@ -153,11 +184,10 @@ func bindMount(source, target string, writable bool) string {
 
 // writeRunFiles assembles the externally managed rootfs passed to Podman; it
 // does not build or extract a container image. It creates mount-point directories,
-// /usr symlinks, and generated hosts/hostname/passwd/group files. Podman supplies
-// resolv.conf using pasta's DNS forwarder and the host's DNS search domains, and overlays
-// separate writable tmpfs mounts on /tmp and /run, so their contents do
+// /usr symlinks, and generated hosts/hostname/passwd/group and lookup files.
+// Podman overlays separate writable tmpfs mounts on /tmp and /run, so their contents do
 // not live in this skeleton. The diagnostic host-canary stays outside rootfs.
-func writeRunFiles(runDir, home string, mode Mode) error {
+func writeRunFiles(runDir, home string, mode Mode, hosts hostEntries) error {
 	root := filepath.Join(runDir, "rootfs")
 	// This is a mount skeleton, not an OS image. Executables and libraries come
 	// from read-only host mounts; project, cache, and shared Qwen state persist writes.
@@ -171,19 +201,17 @@ func writeRunFiles(runDir, home string, mode Mode) error {
 			return fmt.Errorf("Symlink(%s): %w", name, err)
 		}
 	}
-	files := map[string]string{
-		"etc/hosts":    "127.0.0.1 localhost\n::1 localhost\n",
-		"etc/passwd":   fmt.Sprintf("qwen:x:0:0:Qwen:%s:/usr/bin/bash\n", home),
-		"etc/group":    "qwen:x:0:\n",
-		"etc/hostname": "qwen-box\n",
-	}
-	for name, contents := range files {
-		if err := os.WriteFile(filepath.Join(root, name), []byte(contents), 0o600); err != nil {
-			return fmt.Errorf("WriteFile(%s): %w", name, err)
+	data := sandboxFileData{Home: home, UID: os.Getuid(), GID: os.Getgid(), Hosts: hosts}
+	for _, name := range []string{"hosts", "passwd", "group", "hostname"} {
+		if err := writeSandboxFile(filepath.Join(root, "etc", name), data); err != nil {
+			return err
 		}
 	}
+	if err := writeSandboxFile(filepath.Join(runDir, "resolv.conf"), data); err != nil {
+		return err
+	}
 	if mode == ModeHealthCheck {
-		if err := os.WriteFile(filepath.Join(runDir, "host-canary"), []byte("host-only\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(runDir, "host-canary"), nil, 0o600); err != nil {
 			return fmt.Errorf("WriteFile(host-canary): %w", err)
 		}
 	}

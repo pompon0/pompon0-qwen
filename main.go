@@ -54,8 +54,16 @@ func main() {
 			return runSandbox(ctx, args)
 		case ModeHealthCheckProbe:
 			return runHealthCheck(ctx, args.Version, args.Arguments[0], os.Stdout)
-		case ModeFirewallSetup:
-			return installFirewall(os.Stdin)
+		case ModeNetworkSetup:
+			policy, err := readNetworkPolicy(os.Stdin)
+			if err != nil {
+				return err
+			}
+			pid, err := parseContainerPID(args.Arguments[0])
+			if err != nil {
+				return err
+			}
+			return installNetworkPolicy(pid, policy)
 		case ModeHelp:
 			return printHelp(os.Stdout, args.Arguments)
 		default:
@@ -80,7 +88,7 @@ const (
 	// The probe runs inside the sandbox and bypasses host configuration discovery.
 	// It must never load project code, Qwen configuration, or hooks.
 	ModeHealthCheckProbe Mode = "internal-health-check-probe"
-	ModeFirewallSetup    Mode = "internal-firewall-setup"
+	ModeNetworkSetup     Mode = "internal-network-setup"
 )
 
 type Args struct {
@@ -115,7 +123,7 @@ func parseArgs(arguments []string) (Args, error) {
 	}
 
 	switch result.Mode {
-	case ModeQwen, ModeHealthCheck, ModeHealthCheckProbe, ModeFirewallSetup, ModeHelp:
+	case ModeQwen, ModeHealthCheck, ModeHealthCheckProbe, ModeNetworkSetup, ModeHelp:
 	default:
 		return Args{}, fmt.Errorf("unknown launcher command %q", result.Mode)
 	}
@@ -140,9 +148,12 @@ func parseArgs(arguments []string) (Args, error) {
 		if len(positionals) != 0 {
 			return Args{}, fmt.Errorf("health-check accepts no positional arguments")
 		}
-	case ModeFirewallSetup:
-		if len(positionals) != 0 {
-			return Args{}, fmt.Errorf("%s accepts no positional arguments", result.Mode)
+	case ModeNetworkSetup:
+		if len(positionals) != 1 {
+			return Args{}, fmt.Errorf("%s requires CONTAINER_PID", result.Mode)
+		}
+		if _, err := parseContainerPID(positionals[0]); err != nil {
+			return Args{}, err
 		}
 	case ModeHealthCheckProbe:
 		if len(positionals) != 1 {
@@ -184,10 +195,10 @@ Options:
 
 Use qwen-box help [command] for launcher command help.
 Arguments after -- are forwarded to Qwen Code unchanged, including -h/--help.
-DNS uses the host resolver through pasta's DNS forwarder.
+The host resolves endpoint names before startup and writes them to sandbox /etc/hosts.
 Other local network exceptions require --localnet; Qwen settings and arguments cannot grant them.
 
-Requires Podman, Node.js, and npm.
+Requires Podman, crun, Node.js, and npm.
 npm installs and caches the selected Qwen version at runtime inside the sandbox.
 Launcher runs share writable Qwen state and caches, separately from manual runs.
 Selected host ~/.qwen configuration entries are mounted read-only.

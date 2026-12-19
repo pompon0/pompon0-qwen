@@ -49,7 +49,7 @@ func runHealthCheck(ctx context.Context, version QwenVersion, canary string, out
 	if err != nil {
 		return err
 	}
-	if err := verifyNoUserNamespaces(ctx); err != nil {
+	if err := verifyChildUserNamespace(ctx); err != nil {
 		return err
 	}
 	cwd, err := os.Getwd()
@@ -76,7 +76,7 @@ func runHealthCheck(ctx context.Context, version QwenVersion, canary string, out
 		return err
 	}
 	fmt.Fprintln(output, "PASS: denied destination rejected; public TCP works.")
-	fmt.Fprintln(output, "PASS: host canary hidden; /usr read-only; writable project/cache/private Qwen state; no capabilities or further user namespaces.")
+	fmt.Fprintln(output, "PASS: host canary hidden; /usr read-only; writable project/cache/private Qwen state; no capabilities in the sandbox; child user namespaces work.")
 	return nil
 }
 
@@ -115,7 +115,7 @@ func verifyCapabilities(status io.Reader) error {
 	return nil
 }
 
-func verifyNoUserNamespaces(ctx context.Context) error {
+func verifyChildUserNamespace(ctx context.Context) error {
 	// Probe in a child created in a new user namespace, rather than changing
 	// namespaces on a thread owned by Go's multithreaded runtime.
 	// unshare(CLONE_NEWUSER) requires a single-threaded process, so testing it
@@ -127,12 +127,8 @@ func verifyNoUserNamespaces(ctx context.Context) error {
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
 	}
-	err := cmd.Run()
-	if err == nil {
-		return errors.New("FAIL: workload can create further user namespaces")
-	}
-	if !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.ENOSPC) && !errors.Is(err, unix.EUSERS) {
-		return fmt.Errorf("test user namespace restriction: %w", err)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("create child user namespace with a single-ID map: %w", err)
 	}
 	return nil
 }
