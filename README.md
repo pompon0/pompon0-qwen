@@ -24,10 +24,8 @@ The launcher runs rootless Podman with crun and `--cgroups=disabled`.
 Each launch gets a private Podman runtime directory and container store under
 the launcher's temporary directory. Podman uses those paths for startup,
 execution, and cleanup, independently of the caller's `XDG_RUNTIME_DIR`.
-The launcher gives Podman read-only image access to the default rootless
-overlay or VFS store under `$XDG_DATA_HOME/containers/storage` or
-`~/.local/share/containers/storage`. New images go to the launcher’s shared
-cache at `~/.cache/qwen-box-podman/`, with a separate store per driver.
+The launcher shares a VFS image store across qwen-box processes. The outer Qwen
+container starts from a generated root filesystem and needs no image.
 
 Rootless pasta needs access to `/dev/net/tun`. Podman also passes that device
 into the sandbox. Access to the device is subject to the kernel's namespace
@@ -90,46 +88,28 @@ qwen-box --qwen-version latest qwen -- --model your-model
 qwen-box --qwen-version 0.26.1 health-check
 ```
 
-Before starting the sandbox, the launcher uses npm to install the selected Qwen
-package and its dependencies in a private per-launch directory, with npm
-lifecycle scripts disabled. npm stores downloads in the host's
-`~/.cache/qwen-box-npm`, shared across launcher runs and repositories. npm checks
-the registry for updated tags on every launch. The version flag accepts version
-numbers and dist-tags for `@qwen-code/qwen-code`.
+Before starting the sandbox, the launcher uses `npm exec` to prepare the
+selected release in the host's configured npm cache.
+Preparation skips package lifecycle scripts and looks up updated tags on every
+launch. The launcher mounts only the selected installation read-only at
+`/opt/qwen-code` and starts its entry point directly with Node.js.
 
-The entire sandbox `~/.cache` is backed by the host's `~/.cache/qwen-box`,
-shared across launcher executions and repositories. Your ordinary host cache is
-not mounted. XDG variables are neither set nor inherited; tools use their normal
-defaults derived from `HOME`, including `~/.cache`. npm uses its `npm`
-subdirectory. Go uses `go-build` for build results and `go/pkg/mod` for
-downloaded modules, with `GOPATH` set to the cache's `go` subdirectory.
-`GOCACHE` and `GOMODCACHE` are neither set nor inherited; Go derives their defaults
-from `HOME` and `GOPATH`. Tools that
-use `~/.cache` directly also use the isolated cache. Cache paths from the host
-environment are not inherited. Existing host cache files are left untouched.
-
-The launcher mounts the installation read-only at `/opt/qwen-code`. After
-installing the firewall, it starts Qwen's entry point directly with Node.js in
-the project working directory and forwards Qwen arguments unchanged.
+Tool caches persist in the sandbox's writable home. Downloads are subject to
+the egress firewall. The launcher starts Qwen in the project working directory
+and forwards its arguments.
 
 ### Qwen configuration
 
-Configure the model, endpoint, and authentication in your normal host
-`~/.qwen/settings.json`. No `OPENAI_*` shell exports are required.
+Configure the model and endpoint in your normal host `~/.qwen/settings.json`.
+For OAuth, sign in from inside qwen-box.
 
-- `HOME` keeps the resolved host home path; the entire host home is not mounted.
-- Sandbox `~/.qwen` uses the shared writable host directory
-  `~/.local/state/qwen-box` directly, with no extra `qwen/` level.
+- `HOME` keeps the resolved host home path and is backed by
+  `~/.cache/qwen-box`. Sandbox `~/.qwen` lives in that cached home.
 - Existing host `~/.qwen/settings.json`, `.env`, `QWEN.md`, `commands/`, `skills/`,
   and `rules/` are mounted read-only at the same paths inside sandbox `.qwen`.
   Edit these inputs on the host. Configuration entries must not be symlinks.
-- Host `oauth_creds.json` and `mcp-oauth-tokens.json` are copied from `~/.qwen`
-  into launcher state with mode 0600 only when the destination files are absent.
-  Host credentials must be regular files. Qwen can refresh the copies without
-  changing host files; later launches preserve refreshed tokens.
-- After authenticating again on the host, remove the relevant credential copy
-  directly from `~/.local/state/qwen-box/` to seed it on the next launch.
-- Sessions, logs, temporary files, and other Qwen runtime writes persist in
+- Qwen creates its OAuth credentials inside the sandbox when you sign in or
+  authorize an MCP server. Sessions, credentials, and other Qwen state persist in
   shared launcher state. Manual host Qwen sessions are not mounted.
 - If host configuration is absent, Qwen can create launcher-owned configuration.
   Qwen settings and credentials never grant local network access; use the explicit
@@ -145,12 +125,10 @@ host home path.
 - Selected repository → same absolute path: writable, with the original host
   working directory preserved.
 - Repository's root `.git` → same path: read-only overlay on the project mount.
-- `~/.local/state/qwen-box/` → `~/.qwen/`: writable state shared across all
+- `~/.cache/qwen-box/` → sandbox `HOME`: writable home shared across
   launcher executions and repositories.
 - Selected host `~/.qwen/` configuration entries → the same paths inside
   sandbox `.qwen`: read-only overlays on the writable launcher state.
-- `~/.cache/qwen-box/` → `~/.cache/`: the entire writable cache directory,
-  shared across all launcher executions and repositories.
 - `/usr` → the same path: read-only host programs and libraries.
 - `/etc/ssl/certs` and `/etc/ca-certificates` → the same paths, when present:
   read-only host CA trust material for TLS verification.
@@ -159,21 +137,12 @@ host home path.
   user/group files are generated for the sandbox instead.
 - `/dev/net/tun` → sandbox `/dev/net/tun` via Podman’s device option.
 - Launcher executable → `/opt/qwen-box`: read-only launcher and health-check.
-- Per-launch Qwen installation → `/opt/qwen-code`: read-only package and dependencies.
+- Selected host npm cache entry → `/opt/qwen-code`: read-only package and dependencies.
 - `/tmp/qwen-box-run-*/rootfs/` → `/`: a read-only skeleton for one launch.
 - Fresh Podman tmpfs mounts → `/tmp` and `/run`: writable temporary storage,
   discarded with the container.
 - The launcher removes `/tmp/qwen-box-run-*` on normal exit, errors, or
   handled cancellation. A crash or `SIGKILL` can leave it behind.
-- Host `XDG_*` and `TMPDIR` variables do not relocate launcher storage. Ordinary
-  host caches and manual Qwen sessions remain separate.
-- All home-relative paths above are derived from the resolved host home:
-  shared state and cache sources, `.qwen` configuration and mount destinations,
-  sandbox `HOME`, XDG paths, npm/Go cache paths, and the generated passwd entry.
-  State and cache paths are computed when needed rather than stored separately
-  in `Config`.
-- Legacy state/cache directories and the previous nested `qwen/` layout are
-  left untouched. Only the current paths above are used as mount sources.
 
 ### Model configuration example
 
@@ -256,8 +225,8 @@ their equivalents under the well-known NAT64 prefix.
 | `config.go` | Git repository discovery, state paths, environment |
 | `network.go` | Explicit localnet parsing and DNS resolution |
 | `tools/tools.go` | Host executable discovery |
-| `tools/podman.go`, `tools/podman_storage.go` | Podman commands, bind mounts, runtime and image storage |
-| `tools/qwen.go`, `tools/qwen_state.go` | Qwen version selection, npm commands, shared configuration, and credential seeding |
+| `tools/podman.go` | Podman commands, bind mounts, runtime and image storage |
+| `tools/qwen.go`, `tools/qwen_state.go` | Qwen version selection, npm commands, and sandbox configuration |
 | `policy.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs, explicit host mounts, and Podman command arguments |
 | `templates/` | Embedded templates for sandbox files |
@@ -325,7 +294,7 @@ go test -race ./...
 go vet ./...
 ```
 
-Tests cover policy, project selection, environment filtering, credential seeding,
+Tests cover policy, project selection, environment filtering, Qwen configuration,
 sandbox plans, and Podman startup/failure/cancellation handling. The
 `health-check` mode checks actual filesystem/network isolation, writable
 project/cache/Qwen state, and Node.js and selected Qwen version execution on a
@@ -335,7 +304,7 @@ A live integration test creates and removes a rootless container using local tes
 servers, checks filesystem/privilege isolation, and verifies explicit
 IPv4/IPv6 localnet TCP/UDP-port exceptions. It also verifies the preserved
 working directory, read-only Git metadata and host settings, writable session
-state, independent credential replacement, and persistent isolated caches. It
+state, isolation of host files, and persistent isolated caches. It
 uses a test executable inside the container. Each address-family test needs a
 non-loopback address on the host.
 
@@ -344,8 +313,8 @@ POMPON_PODMAN_INTEGRATION=1 go test -run '^TestPodmanIntegration$' -v .
 ```
 
 The image-store integration test starts local fixture images with networking
-disabled. It checks read-only host image access and cache reuse across two
-private Podman stores.
+disabled. It checks that two launcher runs share images and that the host store
+and launcher store stay isolated from each other.
 
 ```sh
 POMPON_PODMAN_INTEGRATION=1 go test -run '^TestPodmanImageStores$' -v ./tools

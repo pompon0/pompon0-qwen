@@ -7,28 +7,27 @@ the upstream commit count and abbreviated commit ID.
 
 The package installs `/usr/bin/qwen-box` and its documentation. Pacman
 manages the launcher and its sandbox dependencies, including crun, Node.js 22 or later,
-and npm. Before starting the sandbox, the launcher installs the release or
-dist-tag selected by `--qwen-version` (default `latest`) with lifecycle scripts
-disabled. npm caches downloads in `~/.cache/qwen-box-npm` across launcher runs.
-The launcher mounts the prepared Qwen installation read-only.
-The host's `~/.cache/qwen-box` backs the sandbox's entire `~/.cache`, including
-Go build and module caches. No existing Qwen installation or nvm runtime is
-required. The package does not run npm, initialize Git
+and npm. Before starting the sandbox, the launcher prepares the release or
+dist-tag selected by `--qwen-version` (default `latest`). The launcher uses the
+host npm configuration and disables lifecycle scripts during setup. It mounts
+the selected Qwen installation read-only while npm inside the sandbox uses its
+own persistent cache.
+The host's `~/.cache/qwen-box` backs the entire writable sandbox home. No existing
+Qwen installation or nvm runtime is required. The package does not run npm, initialize Git
 repositories, or change user configuration during pacman installation.
 
 Runtime mounting structure:
 
-- Host `~/.local/state/qwen-box/` → sandbox `~/.qwen/`: writable state shared
-  across all launcher runs and repositories, without an extra `qwen/` level.
+- Host `~/.cache/qwen-box/` → sandbox `HOME`: writable home shared across
+  launcher runs and repositories.
 - Selected host `~/.qwen` configuration entries → the same sandbox paths:
-  read-only overlays; credential files are seeded into writable launcher copies.
-- Host `~/.cache/qwen-box/` → sandbox `~/.cache/`: writable shared caches.
+  read-only overlays. OAuth logins performed inside the sandbox persist there.
 - Selected repository → the same absolute path: writable, except its root
   `.git` is mounted read-only.
 - Host `/usr` → sandbox `/usr`: read-only programs and libraries.
 - Host `/dev/net/tun` → sandbox `/dev/net/tun` via Podman’s device option.
 - Launcher executable → sandbox `/opt/qwen-box`: read-only launcher and health-check.
-- Per-launch Qwen installation → sandbox `/opt/qwen-code`: read-only package and dependencies.
+- Selected host npm cache entry → sandbox `/opt/qwen-code`: read-only package and dependencies.
 - `/tmp/qwen-box-run-*/rootfs/` → sandbox `/`: a temporary skeleton passed
   to Podman with `--rootfs`, without building or downloading an image.
 - Fresh tmpfs mounts → sandbox `/tmp` and `/run`: writable temporary files.
@@ -38,7 +37,8 @@ Runtime mounting structure:
 See the main README for the complete mount layout and cleanup behavior.
 
 The launcher selects crun, disables per-container cgroups, and uses a private
-Podman runtime directory and container store for each launch.
+Podman runtime directory and container store for each launch. The VFS image
+store is shared across qwen-box processes.
 
 The launcher resolves endpoint names on the host and writes them to the
 sandbox's `/etc/hosts` before launch. Podman uses rootless pasta for networking,

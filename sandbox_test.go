@@ -20,7 +20,8 @@ func TestPodmanPlan(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, mode := range []Mode{ModeQwen, ModeHealthCheck} {
-		plan, err := buildSandbox(config, Args{Mode: mode, Version: "0.26.1", Arguments: []string{"--model", "local"}}, "/run-dir")
+		installation := filepath.Join(config.Home, ".npm/_npx/selected-release")
+		plan, err := buildSandbox(config, Args{Mode: mode, Version: "latest", Arguments: []string{"--model", "local"}}, "/run-dir", installation)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -61,30 +62,25 @@ func TestPodmanPlan(t *testing.T) {
 		if !slices.Contains(mounts[filepath.Join(config.Project, ".git")], "src="+filepath.Join(config.Project, ".git")) {
 			t.Fatal("repository metadata must be mounted from the project")
 		}
-		for _, target := range []string{"/usr", "/etc/resolv.conf", tools.QwenInstallPath, filepath.Join(config.Project, ".git"), filepath.Join(config.Home, ".qwen/settings.json")} {
+		for _, target := range []string{"/usr", "/etc/resolv.conf", filepath.Join(config.Project, ".git"), filepath.Join(config.Home, ".qwen/settings.json")} {
 			if !slices.Contains(mounts[target], "ro=true") {
 				t.Errorf("%s must be read-only", target)
 			}
 		}
-		if _, mounted := mounts[config.Home]; mounted {
-			t.Fatal("host home must not be mounted")
-		}
-		qwenMount := mounts[filepath.Join(config.Home, ".qwen")]
-		if !slices.Contains(qwenMount, "src="+filepath.Join(config.Home, ".local/state/qwen-box")) || slices.Contains(qwenMount, "ro=true") {
-			t.Fatal("Qwen runtime state must use a private writable directory")
-		}
-		cacheMount := mounts[filepath.Join(config.Home, ".cache")]
-		if !slices.Contains(cacheMount, "src="+filepath.Join(config.Home, ".cache/qwen-box")) || slices.Contains(cacheMount, "ro=true") {
-			t.Fatal("the full cache directory must use the writable launcher cache")
+		homeMount := mounts[config.Home]
+		if !slices.Contains(homeMount, "src="+filepath.Join(config.Home, ".cache/qwen-box")) || slices.Contains(homeMount, "ro=true") {
+			t.Fatal("sandbox home must use the writable launcher cache")
 		}
 		if !slices.Contains(mounts[sandboxLauncherPath], "ro=true") {
 			t.Fatal("trusted launcher must be mounted read-only")
 		}
-		if !slices.Contains(mounts[tools.QwenInstallPath], "src=/run-dir/qwen") {
-			t.Fatal("sandbox must mount the prepared Qwen installation")
+		qwenInstallMount := mounts[tools.QwenInstallPath]
+		if !slices.Contains(qwenInstallMount, "src="+installation) || !slices.Contains(qwenInstallMount, "ro=true") {
+			t.Fatal("sandbox must mount the selected host installation read-only")
 		}
 		if mode == ModeQwen {
-			if !slices.Equal(plan.Workload, []string{config.Tools.Node, tools.QwenInstallPath + "/node_modules/.bin/qwen", "--model", "local"}) {
+			entryPoint := tools.QwenInstallPath + "/node_modules/.bin/qwen"
+			if !slices.Equal(plan.Workload, []string{config.Tools.Node, entryPoint, "--model", "local"}) {
 				t.Fatal(plan.Workload)
 			}
 		} else {

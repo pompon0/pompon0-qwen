@@ -91,52 +91,23 @@ func TestInsideUsesPathBoundaries(t *testing.T) {
 }
 
 func TestEnvironmentAllowlist(t *testing.T) {
-	host := map[string]string{"OPENAI_API_KEY": "", "OPENAI_MODEL": "model", "AWS_SECRET_ACCESS_KEY": "secret", "HOME": "/host", "PATH": "/untrusted", "LD_PRELOAD": "unsafe", "NPM_CONFIG_CACHE": "/host/manual-npm-cache"}
-	xdgVariables := []string{"XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"}
-	for _, name := range xdgVariables {
-		host[name] = "/host/custom-xdg"
-	}
-	for _, name := range []string{"GOCACHE", "GOMODCACHE"} {
-		host[name] = "/host/manual-go-cache"
-	}
-	for name, value := range host {
+	const unrelated = "QWEN_BOX_TEST_UNRELATED"
+	for name, value := range map[string]string{
+		"HOME":    "/different-home",
+		"PATH":    "/untrusted",
+		unrelated: "host value",
+	} {
 		t.Setenv(name, value)
 	}
-	for _, name := range []string{"TERM", "OPENAI_BASE_URL"} {
-		t.Setenv(name, "")
-		if err := os.Unsetenv(name); err != nil {
-			t.Fatal(err)
-		}
+	t.Setenv("TERM", "")
+	if err := os.Unsetenv("TERM"); err != nil {
+		t.Fatal(err)
 	}
 	env := (Config{Home: "/host"}).Environment()
 	if env["HOME"] != "/host" || env["PATH"] != "/usr/bin" || env["TERM"] != "xterm-256color" {
 		t.Fatal("sandbox paths or defaults were not applied")
 	}
-	if env["NPM_CONFIG_CACHE"] != "/host/.cache/npm" {
-		t.Fatal("npm must use the isolated cache")
-	}
-	for _, name := range xdgVariables {
-		if _, present := env[name]; present {
-			t.Errorf("%s must use its default rather than an explicit or inherited value", name)
-		}
-	}
-	if env["GOPATH"] != "/host/.cache/go" {
-		t.Fatal("GOPATH must use the isolated cache")
-	}
-	for _, name := range []string{"GOCACHE", "GOMODCACHE"} {
-		if _, present := env[name]; present {
-			t.Errorf("%s must use its default rather than an explicit or inherited value", name)
-		}
-	}
-	if value, ok := env["OPENAI_API_KEY"]; !ok || value != "" {
-		t.Fatal("explicit empty API key was lost")
-	}
-	if env["OPENAI_MODEL"] != "model" {
-		t.Fatal("model not forwarded")
-	}
-	for _, key := range []string{"AWS_SECRET_ACCESS_KEY", "LD_PRELOAD", "OPENAI_BASE_URL"} {
-		if _, ok := env[key]; ok {
-			t.Errorf("unexpected environment key %s", key)
-		}
+	if _, ok := env[unrelated]; ok {
+		t.Errorf("unexpected environment key %s", unrelated)
 	}
 }

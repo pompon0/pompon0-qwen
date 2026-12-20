@@ -72,16 +72,29 @@ func runSandbox(ctx context.Context, invocation Args) error {
 		return fmt.Errorf("MkdirTemp(): %w", err)
 	}
 	defer os.RemoveAll(runDir)
-	if err := config.Tools.PrepareQwen(ctx, invocation.Version, filepath.Join(runDir, "qwen"), filepath.Join(config.Home, ".cache/qwen-box-npm")); err != nil {
+	npmCache, err := config.Tools.NPMCache(ctx, runDir)
+	if err != nil {
 		return err
 	}
-	if err := tools.PrepareQwenState(config.Home, config.stateDir()); err != nil {
+	sandboxHome, err := filepath.EvalSymlinks(config.sandboxHome())
+	if err != nil {
+		return fmt.Errorf("EvalSymlinks(sandbox home): %w", err)
+	}
+	if inside(npmCache, sandboxHome) || inside(sandboxHome, npmCache) ||
+		inside(npmCache, config.Project) || inside(config.Project, npmCache) {
+		return fmt.Errorf("host npm cache %s overlaps the writable sandbox home or workspace", npmCache)
+	}
+	qwenInstallation, err := config.Tools.PrepareQwen(ctx, invocation.Version, runDir, npmCache)
+	if err != nil {
+		return err
+	}
+	if err := tools.PrepareQwenState(config.sandboxHome()); err != nil {
 		return err
 	}
 	if err := writeRunFiles(runDir, config.Home, invocation.Mode, config.Hosts); err != nil {
 		return err
 	}
-	plan, err := buildSandbox(config, invocation, runDir)
+	plan, err := buildSandbox(config, invocation, runDir, qwenInstallation)
 	if err != nil {
 		return err
 	}
@@ -89,7 +102,7 @@ func runSandbox(ctx context.Context, invocation Args) error {
 }
 
 // buildSandbox assembles the Podman arguments and the workload to run after setup.
-func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, error) {
+func buildSandbox(config Config, invocation Args, runDir, qwenInstallation string) (SandboxPlan, error) {
 	name := containerName("qwen-box-" + strings.ToLower(rand.Text()))
 	args := []string{
 		"run", "--detach", "--rm", "--name", string(name), "--rootfs", "--read-only", "--cgroups=disabled",
@@ -108,18 +121,16 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	}
 	mounts := []mountSpec{
 		{"/usr", "/usr", false},
-		{filepath.Join(runDir, "qwen"), tools.QwenInstallPath, false},
+		{qwenInstallation, tools.QwenInstallPath, false},
 		{filepath.Join(runDir, "resolv.conf"), "/etc/resolv.conf", false},
+		{config.sandboxHome(), config.Home, true},
 		{config.Project, config.Project, true},
-		// Give every tool a shared launcher-only cache at the conventional path.
-		{config.cacheDir(), filepath.Join(config.Home, ".cache"), true},
-		{config.stateDir(), filepath.Join(config.Home, ".qwen"), true},
 		// Protect repository metadata within the otherwise writable project.
 		// A bind mount also supports the .git file used by worktrees/submodules.
 		{filepath.Join(config.Project, ".git"), filepath.Join(config.Project, ".git"), false},
 	}
 	// Protect host configuration while leaving Qwen's sessions, logs, and
-	// refreshed credential copies writable in shared launcher-owned state.
+	// credentials writable in shared launcher-owned state.
 	paths, err := tools.QwenConfigPaths(config.Home)
 	if err != nil {
 		return SandboxPlan{}, err
@@ -169,10 +180,7 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	// the supervisor installs the firewall before starting Qwen via podman exec,
 	// then removes the container after Qwen exits.
 	args = append(args, "--", filepath.Join(runDir, "rootfs"), "/usr/bin/sleep", "infinity")
-	podman, err := tools.NewPodman(config.Tools.Podman, filepath.Join(runDir, "podman"), config.Home)
-	if err != nil {
-		return SandboxPlan{}, err
-	}
+	podman := tools.NewPodman(config.Tools.Podman, filepath.Join(runDir, "podman"), config.sandboxHome())
 	return SandboxPlan{Podman: podman, Name: name, RunArguments: args, Workload: workload}, nil
 }
 
@@ -185,7 +193,7 @@ func writeRunFiles(runDir, home string, mode Mode, hosts map[string][]netip.Addr
 	root := filepath.Join(runDir, "rootfs")
 	// This is a mount skeleton, not an OS image. Executables and libraries come
 	// from read-only host mounts; project, cache, and shared Qwen state persist writes.
-	for _, directory := range []string{"usr", "etc", "dev", "proc", "sys", "tmp", "run", tools.QwenInstallPath, filepath.Join(home, ".qwen")} {
+	for _, directory := range []string{"usr", "etc", "dev", "proc", "sys", "tmp", "run", tools.QwenInstallPath, home} {
 		if err := os.MkdirAll(filepath.Join(root, directory), 0o700); err != nil {
 			return fmt.Errorf("MkdirAll(%s): %w", directory, err)
 		}

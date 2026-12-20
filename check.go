@@ -61,7 +61,7 @@ func runHealthCheck(ctx context.Context, canaryFilePath string, output io.Writer
 	if err != nil {
 		return fmt.Errorf("Getwd(): %w", err)
 	}
-	for _, path := range []string{cwd, filepath.Join(os.Getenv("HOME"), ".cache"), filepath.Join(os.Getenv("HOME"), ".qwen")} {
+	for _, path := range []string{cwd, os.Getenv("HOME"), filepath.Join(os.Getenv("HOME"), ".qwen")} {
 		if err := probeWritableDirectory(path); err != nil {
 			return err
 		}

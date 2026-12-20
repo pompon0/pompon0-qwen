@@ -29,10 +29,11 @@ fixture_dir="${0%/*}"
 [[ $XDG_RUNTIME_DIR == "$fixture_dir/podman-state" ]]
 [[ $TMPDIR == "$XDG_RUNTIME_DIR" ]]
 [[ $PODMAN_NO_PAUSE_PROCESS == 1 ]]
+[[ $CONTAINERS_STORAGE_CONF == /dev/null ]]
 [[ $1 == --remote=false && $2 == --runtime=crun && $3 == --cgroup-manager=cgroupfs && $4 == --storage-driver=vfs ]]
 [[ $5 == --root && $6 == "$XDG_RUNTIME_DIR/storage" && $7 == --runroot && $8 == "$XDG_RUNTIME_DIR/runroot" ]]
 [[ $9 == --tmpdir && ${10} == "$XDG_RUNTIME_DIR/libpod/tmp" ]]
-[[ ${11} == --imagestore && ${12} == "$fixture_dir/.cache/qwen-box-podman/vfs" ]]
+[[ ${11} == --imagestore && ${12} == "$fixture_dir/.cache/qwen-box/.local/share/containers/storage" ]]
 shift 12
 case "$1" in
  info) if [[ -f "$fixture_dir/rootful" ]]; then echo false; else echo true; fi ;;
@@ -53,11 +54,7 @@ esac
 	if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("XDG_DATA_HOME", filepath.Join(directory, "data"))
-	podman, err := tools.NewPodman(executable, filepath.Join(directory, "podman-state"), directory)
-	if err != nil {
-		t.Fatal(err)
-	}
+	podman := tools.NewPodman(executable, filepath.Join(directory, "podman-state"), filepath.Join(directory, ".cache/qwen-box"))
 	return podman, directory
 }
 

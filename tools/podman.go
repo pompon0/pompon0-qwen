@@ -20,16 +20,16 @@ const controlTimeout = 30 * time.Second
 type Podman struct {
 	executable string
 	directory  string
-	images     podmanImages
+	imageCache string
 }
 
-// NewPodman configures a private runtime directory and discovers the shared image stores.
-func NewPodman(executable, directory, home string) (Podman, error) {
-	images, err := discoverPodmanImages(home)
-	if err != nil {
-		return Podman{}, err
+// NewPodman configures private runtime state and the launcher-only image cache.
+func NewPodman(executable, directory, cacheRoot string) Podman {
+	return Podman{
+		executable: executable,
+		directory:  directory,
+		imageCache: filepath.Join(cacheRoot, ".local/share/containers/storage"),
 	}
-	return Podman{executable: executable, directory: directory, images: images}, nil
 }
 
 // Prepare creates the private runtime directory and prepares the shared image cache.
@@ -37,25 +37,27 @@ func (p Podman) Prepare() error {
 	if err := os.Mkdir(p.directory, 0o700); err != nil {
 		return fmt.Errorf("Mkdir(private Podman directory): %w", err)
 	}
-	return p.images.prepareCache()
+	if err := os.MkdirAll(p.imageCache, 0o700); err != nil {
+		return fmt.Errorf("MkdirAll(Podman image cache): %w", err)
+	}
+	return nil
 }
 
 // Command supplies the runtime, storage paths, and environment shared by every Podman call for this run.
 func (p Podman) Command(ctx context.Context, args ...string) *exec.Cmd {
 	options := []string{
-		"--remote=false", "--runtime=crun", "--cgroup-manager=cgroupfs", "--storage-driver=" + string(p.images.driver),
+		"--remote=false", "--runtime=crun", "--cgroup-manager=cgroupfs", "--storage-driver=vfs",
 		"--root", filepath.Join(p.directory, "storage"),
 		"--runroot", filepath.Join(p.directory, "runroot"),
 		"--tmpdir", filepath.Join(p.directory, "libpod/tmp"),
-		"--imagestore", p.images.cache,
-	}
-	if host, ok := p.images.host.Get(); ok {
-		options = append(options, "--storage-opt", string(p.images.driver)+".imagestore="+host)
+		"--imagestore", p.imageCache,
 	}
 	cmd := exec.CommandContext(ctx, p.executable, append(options, args...)...)
 	// Override the caller's runtime directory and avoid leaving a Podman
-	// pause process behind after removing this run's store.
-	cmd.Env = append(cmd.Environ(), "XDG_RUNTIME_DIR="+p.directory, "TMPDIR="+p.directory, "PODMAN_NO_PAUSE_PROCESS=1")
+	// pause process behind after removing this run's store. Use only the
+	// storage paths above, including when host storage.conf lists extra stores.
+	cmd.Env = append(cmd.Environ(), "XDG_RUNTIME_DIR="+p.directory, "TMPDIR="+p.directory, "PODMAN_NO_PAUSE_PROCESS=1",
+		"CONTAINERS_STORAGE_CONF=/dev/null")
 	return cmd
 }
 

@@ -37,9 +37,6 @@ func TestPodmanIntegration(t *testing.T) {
 	if os.Getenv("POMPON_PODMAN_INTEGRATION") != "1" {
 		t.Skip("set POMPON_PODMAN_INTEGRATION=1 to test a live rootless Podman sandbox")
 	}
-	for _, name := range []string{"OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"} {
-		t.Setenv(name, "")
-	}
 	for _, test := range []struct {
 		name, network string
 		ipv4          bool
@@ -68,17 +65,17 @@ func TestPodmanIntegration(t *testing.T) {
 			directory := t.TempDir()
 			root := filepath.Join(directory, "run")
 			config := Config{Project: filepath.Join(directory, "project"), Home: filepath.Join(directory, "home"), WorkingDirectory: filepath.Join(directory, "project/nested"), Tools: tools.Tools{Podman: "/usr/bin/podman", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
-			for _, path := range []string{filepath.Join(config.Project, ".git"), config.WorkingDirectory, filepath.Join(config.Home, ".qwen"), filepath.Join(config.cacheDir(), "npm"), config.stateDir(), filepath.Join(root, "qwen")} {
+			for _, path := range []string{filepath.Join(config.Project, ".git"), config.WorkingDirectory, filepath.Join(config.Home, ".qwen"), filepath.Join(config.Home, ".cache"), config.sandboxHome(), filepath.Join(root, "qwen")} {
 				if err := os.MkdirAll(path, 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
-			for _, name := range []string{".qwen/settings.json", ".qwen/.env", ".qwen/oauth_creds.json", ".qwen/manual-session", "host-secret", ".cache/manual-cache"} {
+			for _, name := range []string{".qwen/settings.json", ".qwen/.env", ".qwen/manual-session", "host-secret", ".cache/manual-cache"} {
 				if err := os.WriteFile(filepath.Join(config.Home, name), []byte("host data"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if err := tools.PrepareQwenState(config.Home, config.stateDir()); err != nil {
+			if err := tools.PrepareQwenState(config.sandboxHome()); err != nil {
 				t.Fatal(err)
 			}
 			probeEnvironment := map[string]string{
@@ -103,7 +100,7 @@ func TestPodmanIntegration(t *testing.T) {
 			if err := writeRunFiles(root, config.Home, ModeHealthCheck, config.Hosts); err != nil {
 				t.Fatal(err)
 			}
-			plan, err := buildSandbox(config, Args{Mode: ModeHealthCheck}, root)
+			plan, err := buildSandbox(config, Args{Mode: ModeHealthCheck}, root, filepath.Join(root, "qwen"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -145,19 +142,11 @@ func TestPodmanIntegration(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if data, err := os.ReadFile(filepath.Join(config.stateDir(), "oauth_creds.json")); err != nil || string(data) != "refreshed" {
-				t.Fatalf("private credential refresh did not persist: %q, %v", data, err)
-			}
-			if data, err := os.ReadFile(filepath.Join(config.Home, ".qwen/oauth_creds.json")); err != nil || string(data) != "host data" {
-				t.Fatalf("host credentials changed: %q, %v", data, err)
-			}
-			if _, err := os.Stat(filepath.Join(config.stateDir(), "tmp/session-probe")); err != nil {
+			if _, err := os.Stat(filepath.Join(config.sandboxHome(), ".qwen/tmp/session-probe")); err != nil {
 				t.Fatalf("private session data did not persist: %v", err)
 			}
-			for _, name := range []string{"npm/shared-cache-probe", "go-build/shared-cache-probe"} {
-				if data, err := os.ReadFile(filepath.Join(config.cacheDir(), name)); err != nil || string(data) != "cached" {
-					t.Fatalf("cache writes did not persist on host: %q, %v", data, err)
-				}
+			if data, err := os.ReadFile(filepath.Join(config.sandboxHome(), "shared-home-probe")); err != nil || string(data) != "cached" {
+				t.Fatalf("home writes did not persist: %q, %v", data, err)
 			}
 			err = plan.Podman.Command(ctx, "container", "exists", string(plan.Name)).Run()
 			if exited, ok := errors.AsType[*exec.ExitError](err); !ok || exited.ExitCode() != 1 {
@@ -245,7 +234,7 @@ func TestPodmanProbe(t *testing.T) {
 	if cwd != os.Getenv("POMPON_TEST_CWD") {
 		t.Fatalf("sandbox working directory %q differs from host %q", cwd, os.Getenv("POMPON_TEST_CWD"))
 	}
-	for _, directory := range []string{cwd, filepath.Join(os.Getenv("HOME"), ".cache"), filepath.Join(os.Getenv("HOME"), ".qwen")} {
+	for _, directory := range []string{cwd, os.Getenv("HOME"), filepath.Join(os.Getenv("HOME"), ".qwen")} {
 		if err := probeWritableDirectory(directory); err != nil {
 			t.Fatal(err)
 		}
@@ -264,17 +253,6 @@ func TestPodmanProbe(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(qwen, "manual-session")); !os.IsNotExist(err) {
 		t.Fatalf("manual Qwen session exposed: %v", err)
 	}
-	credential := filepath.Join(qwen, "oauth_creds.json")
-	if data, err := os.ReadFile(credential); err != nil || string(data) != "host data" {
-		t.Fatalf("credentials were not seeded: %q, %v", data, err)
-	}
-	// Token refreshes commonly replace a file by rename rather than truncating it.
-	if err := os.WriteFile(credential+".tmp", []byte("refreshed"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(credential+".tmp", credential); err != nil {
-		t.Fatal(err)
-	}
 	if err := os.MkdirAll(filepath.Join(qwen, "tmp"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -287,13 +265,8 @@ func TestPodmanProbe(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".cache/manual-cache")); !os.IsNotExist(err) {
 		t.Fatalf("manual host cache exposed: %v", err)
 	}
-	for _, cache := range []string{os.Getenv("NPM_CONFIG_CACHE"), filepath.Join(os.Getenv("HOME"), ".cache/go-build")} {
-		if err := os.MkdirAll(cache, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(cache, "shared-cache-probe"), []byte("cached"), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), "shared-home-probe"), []byte("cached"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := os.Stat(os.Getenv("POMPON_TEST_CANARY")); !os.IsNotExist(err) {
 		t.Fatal("host-only path was exposed", err)

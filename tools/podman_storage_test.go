@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -17,27 +16,31 @@ func TestPodmanImageStores(t *testing.T) {
 	if os.Getenv("POMPON_PODMAN_INTEGRATION") != "1" {
 		t.Skip("set POMPON_PODMAN_INTEGRATION=1 to test live Podman image storage")
 	}
-	for _, driver := range []podmanStorageDriver{podmanOverlay, podmanVFS} {
-		t.Run(string(driver), func(t *testing.T) {
-			checkPodmanImageStores(t, driver)
-		})
-	}
-}
-
-// checkPodmanImageStores starts images from both stores using a fresh Podman runtime directory.
-func checkPodmanImageStores(t *testing.T, driver podmanStorageDriver) {
-	t.Helper()
 	home := t.TempDir()
 	dataHome := filepath.Join(home, ".local/share")
 	t.Setenv("XDG_DATA_HOME", dataHome)
-	newRun := func(images podmanImages) Podman {
-		t.Helper()
-		if err := images.prepareCache(); err != nil {
+
+	host := Podman{
+		executable: "/usr/bin/podman",
+		directory:  filepath.Join(t.TempDir(), "podman"),
+		imageCache: filepath.Join(dataHome, "containers/storage"),
+	}
+	hostConfig := filepath.Join(t.TempDir(), "storage.conf")
+	config := fmt.Sprintf("[storage]\ndriver = \"vfs\"\n[storage.options]\nadditionalimagestores = [%q]\n", host.imageCache)
+	if err := os.WriteFile(hostConfig, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CONTAINERS_STORAGE_CONF", hostConfig)
+
+	cacheRoot := filepath.Join(home, ".cache/qwen-box")
+	first := NewPodman("/usr/bin/podman", filepath.Join(t.TempDir(), "podman"), cacheRoot)
+	second := NewPodman("/usr/bin/podman", filepath.Join(t.TempDir(), "podman"), cacheRoot)
+	for _, podman := range []Podman{host, first, second} {
+		if err := podman.Prepare(); err != nil {
 			t.Fatal(err)
 		}
-		return Podman{executable: "/usr/bin/podman", directory: t.TempDir(), images: images}
 	}
-	host := newRun(podmanImages{driver: driver, cache: filepath.Join(dataHome, "containers/storage")})
+
 	const hostName = "localhost/qwen-box-host-test:latest"
 	const cachedName = "localhost/qwen-box-cache-test:latest"
 	importImage := func(podman Podman, name string) {
@@ -52,27 +55,34 @@ func checkPodmanImageStores(t *testing.T, driver podmanStorageDriver) {
 		})
 	}
 	importImage(host, hostName)
-	images, err := discoverPodmanImages(home)
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := newRun(images)
 	importImage(first, cachedName)
-	second := newRun(images)
-	for i, name := range []string{hostName, cachedName} {
-		readOnly, err := second.Run(t.Context(), strings.NewReader(""), "images", "--filter=reference="+name, "--format", "{{.ReadOnly}}")
-		if err != nil || readOnly != strconv.FormatBool(name == hostName) {
-			t.Fatalf("image %s read-only status = %q, err = %v", name, readOnly, err)
+
+	queryImage := func(podman Podman, name string) string {
+		t.Helper()
+		output, err := podman.Run(t.Context(), strings.NewReader(""), "images", "--filter=reference="+name, "--format", "{{.ReadOnly}}")
+		if err != nil {
+			t.Fatal(err)
 		}
-		container := fmt.Sprintf("qwen-box-image-test-%d", i)
-		output, err := second.Run(t.Context(), strings.NewReader(""), "run", "--name", container, "--pull=never", "--cgroups=disabled", "--network=none", "--userns=host",
-			"--mount", BindMount("/usr", "/usr", false), name, "/usr/bin/cat", "/image-name")
-		if _, cleanupErr := second.Run(t.Context(), strings.NewReader(""), "rm", "--force", "--ignore", container); cleanupErr != nil {
-			t.Error(cleanupErr)
-		}
-		if err != nil || output != name {
-			t.Fatalf("run image %s: output %q, err %v", name, output, err)
-		}
+		return output
+	}
+	if output := queryImage(second, hostName); output != "" {
+		t.Fatalf("host image is visible to the launcher: %q", output)
+	}
+	if output := queryImage(host, cachedName); output != "" {
+		t.Fatalf("launcher image is visible to the host store: %q", output)
+	}
+	if output := queryImage(second, cachedName); output != "false" {
+		t.Fatalf("shared launcher image read-only status = %q, want false", output)
+	}
+
+	const container = "qwen-box-image-test"
+	output, err := second.Run(t.Context(), strings.NewReader(""), "run", "--name", container, "--pull=never", "--cgroups=disabled", "--network=none", "--userns=host",
+		"--mount", BindMount("/usr", "/usr", false), cachedName, "/usr/bin/cat", "/image-name")
+	if _, cleanupErr := second.Run(t.Context(), strings.NewReader(""), "rm", "--force", "--ignore", container); cleanupErr != nil {
+		t.Error(cleanupErr)
+	}
+	if err != nil || output != cachedName {
+		t.Fatalf("run image %s: output %q, err %v", cachedName, output, err)
 	}
 }
 

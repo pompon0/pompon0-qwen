@@ -17,20 +17,12 @@ type Config struct {
 	Hosts            map[string][]netip.Addr // Resolved endpoints for the sandbox hosts file.
 	Project          string                  // Repository mounted at the same absolute path; root .git is read-only.
 	WorkingDirectory string                  // Host working directory, a subdirectory of Project.
-	// Home is the resolved host home directory; it is not mounted as a whole.
-	// Derived paths and settings:
-	//   - Home/.local/state/qwen-box -> Home/.qwen [rw]: qwen state shared across qwen-box instances.
-	//   - Home/.cache/qwen-box -> Home/.cache [rw]: cache shared across qwen-box instances (GO and NPM caches are also there)
-	//   - Home/.qwen/<configs> -> Home/.qwen/<configs> [ro]: qwen configuration
-	//   - Home/.qwen/<creds> -> Home/.qwen/<creds> [copy]: qwen initial oauth credentials
-	//   - HOME and the generated passwd entry: the same resolved home path.
+	// Home is the resolved host home path and the sandbox's HOME.
 	Home  string
 	Tools tools.Tools // Host executables used to create and supervise the sandbox.
 }
 
-func (c Config) stateDir() string { return filepath.Join(c.Home, ".local/state/qwen-box") }
-
-func (c Config) cacheDir() string { return filepath.Join(c.Home, ".cache/qwen-box") }
+func (c Config) sandboxHome() string { return filepath.Join(c.Home, ".cache/qwen-box") }
 
 // discoverConfig resolves explicit localnet entries and builds sandbox configuration from the host working
 // directory and environment. It rejects root users and resolves symlinks in the
@@ -40,17 +32,8 @@ func (c Config) cacheDir() string { return filepath.Join(c.Home, ".cache/qwen-bo
 // uses the same resolved absolute path as the host working directory.
 //
 // It requires executable podman, node, and npm files in /usr/bin, then
-// creates shared persistent state at ~/.local/state/qwen-box for all
-// launcher executions, regardless of repository. It resolves the state
-// path's symlinks and rejects state inside the repository. Home is the resolved
-// host home; selected .qwen configuration files are shared read-only over a
-// writable launcher-owned .qwen directory backed by Home/.local/state/qwen-box, shared
-// across all repositories. Credentials are seeded once from the host and refreshed only
-// in that launcher state. The writable cache at ~/.cache/qwen-box is
-// mounted as ~/.cache and shared across launcher runs, separately from ordinary
-// host caches. New directories use
-// mode 0700; existing permissions are unchanged. Directories may remain after
-// a later error. Per-launch skeletons are created separately by runSandbox.
+// creates the shared sandbox home at ~/.cache/qwen-box. The resolved sandbox
+// home must be outside the repository. Per-launch skeletons are created by runSandbox.
 //
 // The sandbox environment uses fixed defaults, inherits TERM (default
 // xterm-256color), and forwards only OPENAI_BASE_URL,
@@ -90,20 +73,19 @@ func discoverConfig(ctx context.Context, localnet Localnet) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	// Share Qwen runtime state across launcher executions and repositories.
 	c.Home = home
-	if err := os.MkdirAll(c.stateDir(), 0o700); err != nil {
-		return c, err
+	if inside(c.sandboxHome(), c.Project) {
+		return c, fmt.Errorf("sandbox home must be outside the project")
 	}
-	state, err := filepath.EvalSymlinks(c.stateDir())
+	if err := os.MkdirAll(c.sandboxHome(), 0o700); err != nil {
+		return c, fmt.Errorf("MkdirAll(sandbox home): %w", err)
+	}
+	sandboxHome, err := filepath.EvalSymlinks(c.sandboxHome())
 	if err != nil {
-		return c, err
+		return c, fmt.Errorf("EvalSymlinks(sandbox home): %w", err)
 	}
-	if inside(state, c.Project) {
-		return c, fmt.Errorf("sandbox state must be outside the project")
-	}
-	if err := os.MkdirAll(filepath.Join(c.cacheDir(), "npm"), 0o700); err != nil {
-		return c, fmt.Errorf("MkdirAll(cache): %w", err)
+	if inside(sandboxHome, c.Project) {
+		return c, fmt.Errorf("sandbox home must be outside the project")
 	}
 	return c, nil
 }
@@ -141,17 +123,14 @@ func (c Config) Environment() map[string]string {
 	if !ok {
 		term = "xterm-256color"
 	}
-	cache := filepath.Join(c.Home, ".cache")
 	env := map[string]string{
-		"HOME":             c.Home,
-		"USER":             "qwen",
-		"LOGNAME":          "qwen",
-		"PATH":             "/usr/bin",
-		"LANG":             "C.UTF-8",
-		"TERM":             term,
-		"TMPDIR":           "/tmp",
-		"NPM_CONFIG_CACHE": filepath.Join(cache, "npm"),
-		"GOPATH":           filepath.Join(cache, "go"),
+		"HOME":    c.Home,
+		"USER":    "qwen",
+		"LOGNAME": "qwen",
+		"PATH":    "/usr/bin",
+		"LANG":    "C.UTF-8",
+		"TERM":    term,
+		"TMPDIR":  "/tmp",
 	}
 	for _, name := range []string{"OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"} {
 		if value, ok := os.LookupEnv(name); ok {
