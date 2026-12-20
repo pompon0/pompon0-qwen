@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"golang.org/x/sys/unix"
 )
@@ -66,8 +67,8 @@ func TestPodmanIntegration(t *testing.T) {
 			deniedAddress := netip.MustParseAddrPort(other.Listener.Addr().String())
 			directory := t.TempDir()
 			root := filepath.Join(directory, "run")
-			config := Config{Project: filepath.Join(directory, "project"), Home: filepath.Join(directory, "home"), WorkingDirectory: filepath.Join(directory, "project/nested"), Tools: Tools{Podman: "/usr/bin/podman", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
-			for _, path := range []string{filepath.Join(config.Project, ".git"), config.WorkingDirectory, filepath.Join(config.Home, ".qwen"), filepath.Join(config.cacheDir(), "npm"), config.stateDir(), root} {
+			config := Config{Project: filepath.Join(directory, "project"), Home: filepath.Join(directory, "home"), WorkingDirectory: filepath.Join(directory, "project/nested"), Tools: tools.Tools{Podman: "/usr/bin/podman", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
+			for _, path := range []string{filepath.Join(config.Project, ".git"), config.WorkingDirectory, filepath.Join(config.Home, ".qwen"), filepath.Join(config.cacheDir(), "npm"), config.stateDir(), filepath.Join(root, "qwen")} {
 				if err := os.MkdirAll(path, 0o700); err != nil {
 					t.Fatal(err)
 				}
@@ -77,7 +78,7 @@ func TestPodmanIntegration(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := prepareQwenState(config.Home, config.stateDir()); err != nil {
+			if err := tools.PrepareQwenState(config.Home, config.stateDir()); err != nil {
 				t.Fatal(err)
 			}
 			probeEnvironment := map[string]string{
@@ -140,7 +141,7 @@ func TestPodmanIntegration(t *testing.T) {
 						}
 					})
 				}
-				return plan.Run(ctx, config.Tools, policy)
+				return plan.Run(ctx, policy)
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -158,8 +159,7 @@ func TestPodmanIntegration(t *testing.T) {
 					t.Fatalf("cache writes did not persist on host: %q, %v", data, err)
 				}
 			}
-			podman := podmanRun{executable: config.Tools.Podman, directory: plan.PodmanDirectory}
-			err = podman.command(ctx, "container", "exists", string(plan.Name)).Run()
+			err = plan.Podman.Command(ctx, "container", "exists", string(plan.Name)).Run()
 			if exited, ok := errors.AsType[*exec.ExitError](err); !ok || exited.ExitCode() != 1 {
 				t.Fatalf("expected sandbox container to be absent, got %v", err)
 			}
@@ -207,16 +207,10 @@ func TestPodmanProbe(t *testing.T) {
 	if strconv.Itoa(os.Getuid()) != os.Getenv("POMPON_TEST_UID") || strconv.Itoa(os.Getgid()) != os.Getenv("POMPON_TEST_GID") {
 		t.Fatalf("sandbox did not preserve the caller's UID:GID, got %d:%d", os.Getuid(), os.Getgid())
 	}
-	status, err := os.Open("/proc/self/status")
-	if err != nil {
+	if err := verifyCapabilities(); err != nil {
 		t.Fatal(err)
 	}
-	err = verifyCapabilities(status)
-	status.Close()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tryRunChildNS(t.Context()); err != nil {
+	if err := probeNSCreation(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var filesystem unix.Statfs_t
@@ -252,7 +246,7 @@ func TestPodmanProbe(t *testing.T) {
 		t.Fatalf("sandbox working directory %q differs from host %q", cwd, os.Getenv("POMPON_TEST_CWD"))
 	}
 	for _, directory := range []string{cwd, filepath.Join(os.Getenv("HOME"), ".cache"), filepath.Join(os.Getenv("HOME"), ".qwen")} {
-		if err := verifyWritableDirectory(directory); err != nil {
+		if err := probeWritableDirectory(directory); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -319,9 +313,8 @@ func TestPodmanProbe(t *testing.T) {
 		t.Fatal("allowed UDP endpoint was blocked", err)
 	}
 	denied := netip.MustParseAddrPort(os.Getenv("POMPON_TEST_DENIED"))
-	err = probeTCP(t.Context(), denied)
-	if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EHOSTUNREACH) && !errors.Is(err, unix.ENETUNREACH) {
-		t.Fatalf("other host port was not explicitly rejected: %v", err)
+	if err := probeEgress(t.Context(), []netip.AddrPort{denied}, []netip.AddrPort{model}); err != nil {
+		t.Fatal(err)
 	}
 	err = exchangeUDP(t.Context(), denied.String())
 	if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EHOSTUNREACH) && !errors.Is(err, unix.ENETUNREACH) {

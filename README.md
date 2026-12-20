@@ -14,9 +14,9 @@ repository is public. It is not published to the AUR yet.
 
 The package builds from source with Go 1.27.3 or later and installs the launcher
 at `/usr/bin/qwen-box`. Pacman manages its sandbox dependencies, including
-Node.js 22 or later and npm. Qwen Code is installed by npm at runtime inside the
-sandbox; no existing Qwen installation or nvm setup is required. Run as your
-ordinary user with working rootless Podman and crun on a Linux kernel with
+Node.js 22 or later and npm. The launcher prepares Qwen Code with npm before
+starting the sandbox. Run as your ordinary user with working rootless Podman
+and crun on a Linux kernel with
 nftables support. The sandbox preserves the caller’s UID and GID with Podman’s
 `keep-id` mode. One UID/GID mapping suffices for this one-user rootfs.
 
@@ -24,6 +24,10 @@ The launcher runs rootless Podman with crun and `--cgroups=disabled`.
 Each launch gets a private Podman runtime directory and container store under
 the launcher's temporary directory. Podman uses those paths for startup,
 execution, and cleanup, independently of the caller's `XDG_RUNTIME_DIR`.
+The launcher gives Podman read-only image access to the default rootless
+overlay or VFS store under `$XDG_DATA_HOME/containers/storage` or
+`~/.local/share/containers/storage`. New images go to the launcher’s shared
+cache at `~/.cache/qwen-box-podman/`, with a separate store per driver.
 
 Rootless pasta needs access to `/dev/net/tun`. Podman also passes that device
 into the sandbox. Access to the device is subject to the kernel's namespace
@@ -86,13 +90,12 @@ qwen-box --qwen-version latest qwen -- --model your-model
 qwen-box --qwen-version 0.26.1 health-check
 ```
 
-The launcher runs `npm exec --package=@qwen-code/qwen-code@VERSION -- qwen`
-after installing the firewall. npm resolves tags against the registry at startup
-and installs missing packages in the sandbox's `~/.cache/npm`. On the host,
-these files live in `~/.cache/qwen-box/npm`. Downloads are shared across
-repositories and launches; npm manages the cache. A new `latest` release is
-selected on the next launch. Version numbers and dist-tags are accepted; local
-paths, Git URLs, and alternate packages are not.
+Before starting the sandbox, the launcher uses npm to install the selected Qwen
+package and its dependencies in a private per-launch directory, with npm
+lifecycle scripts disabled. npm stores downloads in the host's
+`~/.cache/qwen-box-npm`, shared across launcher runs and repositories. npm checks
+the registry for updated tags on every launch. The version flag accepts version
+numbers and dist-tags for `@qwen-code/qwen-code`.
 
 The entire sandbox `~/.cache` is backed by the host's `~/.cache/qwen-box`,
 shared across launcher executions and repositories. Your ordinary host cache is
@@ -105,11 +108,9 @@ from `HOME` and `GOPATH`. Tools that
 use `~/.cache` directly also use the isolated cache. Cache paths from the host
 environment are not inherited. Existing host cache files are left untouched.
 
-Installation and package scripts run with the sandbox's normal restrictions.
-Package discovery uses the empty `/opt/qwen-box-npm` directory as its npm
-prefix, preserving the project working directory without using project-local
-Qwen packages. Node.js and npm come from the read-only host `/usr` mount. Qwen
-arguments are forwarded unchanged after npm's `--` separator.
+The launcher mounts the installation read-only at `/opt/qwen-code`. After
+installing the firewall, it starts Qwen's entry point directly with Node.js in
+the project working directory and forwards Qwen arguments unchanged.
 
 ### Qwen configuration
 
@@ -158,6 +159,7 @@ host home path.
   user/group files are generated for the sandbox instead.
 - `/dev/net/tun` → sandbox `/dev/net/tun` via Podman’s device option.
 - Launcher executable → `/opt/qwen-box`: read-only launcher and health-check.
+- Per-launch Qwen installation → `/opt/qwen-code`: read-only package and dependencies.
 - `/tmp/qwen-box-run-*/rootfs/` → `/`: a read-only skeleton for one launch.
 - Fresh Podman tmpfs mounts → `/tmp` and `/run`: writable temporary storage,
   discarded with the container.
@@ -214,9 +216,8 @@ CGNAT, multicast, and reserved/documentation ranges. Host interfaces and routes
 are not inspected: public addresses remain allowed even when assigned to the
 host or used on a directly connected network. Each blacklist prefix has its own
 nftables rule; overlapping prefixes are valid without sorting or merging.
-The host resolves the npm registry, supported default provider hosts, the
-hostname in `OPENAI_BASE_URL`, and names supplied with `--localnet` before
-launch. The launcher writes their addresses to `/etc/hosts`. For other names,
+The host resolves names supplied with `--localnet` before launch. The launcher
+writes their addresses to `/etc/hosts`. For other names,
 the sandbox queries Cloudflare's public DNS at `1.1.1.1` or
 `2606:4700:4700::1111`, subject to the same egress firewall as other traffic.
 Public IPv6 connectivity depends on the host's IPv6 routes.
@@ -239,9 +240,8 @@ Local access is controlled by the launcher's explicit `--localnet` flag.
   address blocks. Repeating the flag replaces the previous list.
 - Qwen configuration, credentials, forwarded environment variables, and arguments
   after `--` cannot grant exceptions. The launcher does not parse model settings.
-- Add additional service hostnames via `--localnet`. Private model endpoints
-  still require `--localnet` when their hostname is supplied by `OPENAI_BASE_URL`.
-  Relaunch to refresh lookup results and exceptions.
+- List private model endpoints in `--localnet`, including those configured
+  through `OPENAI_BASE_URL`. Relaunch to refresh lookup results and exceptions.
 - Loopback connections stay inside the sandbox. Access to non-loopback local
   addresses follows the normal port-specific policy.
 
@@ -252,9 +252,11 @@ The well-known NAT64 prefix follows the equivalent IPv4 destination blocks.
 | File | Responsibility |
 | --- | --- |
 | `main.go` | CLI entry point, launcher flags, command validation, help, signals, and exit status |
-| `config.go` | Git repository discovery, tool discovery, state paths, environment |
+| `config.go` | Git repository discovery, state paths, environment |
 | `network.go` | Explicit localnet parsing and DNS resolution |
-| `tools.go` | Host tool commands, npm version selection, shared configuration inputs, and credential seeding |
+| `tools/tools.go` | Host executable discovery |
+| `tools/podman.go`, `tools/podman_storage.go` | Podman commands, bind mounts, runtime and image storage |
+| `tools/qwen.go`, `tools/qwen_state.go` | Qwen version selection, npm commands, shared configuration, and credential seeding |
 | `policy.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs, explicit host mounts, and Podman command arguments |
 | `templates/` | Embedded templates for sandbox files |
@@ -338,4 +340,12 @@ non-loopback address on the host.
 
 ```sh
 POMPON_PODMAN_INTEGRATION=1 go test -run '^TestPodmanIntegration$' -v .
+```
+
+The image-store integration test starts local fixture images with networking
+disabled. It checks read-only host image access and cache reuse across two
+private Podman stores.
+
+```sh
+POMPON_PODMAN_INTEGRATION=1 go test -run '^TestPodmanImageStores$' -v ./tools
 ```

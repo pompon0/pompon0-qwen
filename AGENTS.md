@@ -12,5 +12,7 @@ golang rules:
 * never remove comments if they still apply
 * use modern golang syntax at all times
 * use slog for logging
+* use `verify` for exhaustive checks and `probe` for checks that sample behavior
 * build stack traces when returning error by using 'fmt.Errorf("<call>(<optional call context>): %w",err)'
   don't wrap the error in case it is not usefull (in thin wrapper functions for example, or generic wrappers)
+* don't mock out inputs in tests. Test with real inputs whenever possible.

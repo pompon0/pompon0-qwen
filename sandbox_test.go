@@ -7,10 +7,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pompon0/pompon0-qwen/tools"
 )
 
 func TestPodmanPlan(t *testing.T) {
-	config := Config{Project: "/host/project, with spaces", Home: t.TempDir(), WorkingDirectory: "/host/project, with spaces/sub", Tools: Tools{NPM: "/tools/npm"}}
+	config := Config{Project: "/host/project, with spaces", Home: t.TempDir(), WorkingDirectory: "/host/project, with spaces/sub", Tools: tools.Tools{Node: "/tools/node"}}
 	if err := os.Mkdir(filepath.Join(config.Home, ".qwen"), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +61,7 @@ func TestPodmanPlan(t *testing.T) {
 		if !slices.Contains(mounts[filepath.Join(config.Project, ".git")], "src="+filepath.Join(config.Project, ".git")) {
 			t.Fatal("repository metadata must be mounted from the project")
 		}
-		for _, target := range []string{"/usr", "/etc/resolv.conf", filepath.Join(config.Project, ".git"), filepath.Join(config.Home, ".qwen/settings.json")} {
+		for _, target := range []string{"/usr", "/etc/resolv.conf", tools.QwenInstallPath, filepath.Join(config.Project, ".git"), filepath.Join(config.Home, ".qwen/settings.json")} {
 			if !slices.Contains(mounts[target], "ro=true") {
 				t.Errorf("%s must be read-only", target)
 			}
@@ -78,16 +80,16 @@ func TestPodmanPlan(t *testing.T) {
 		if !slices.Contains(mounts[sandboxLauncherPath], "ro=true") {
 			t.Fatal("trusted launcher must be mounted read-only")
 		}
+		if !slices.Contains(mounts[tools.QwenInstallPath], "src=/run-dir/qwen") {
+			t.Fatal("sandbox must mount the prepared Qwen installation")
+		}
 		if mode == ModeQwen {
-			if plan.Workload[0] != config.Tools.NPM {
-				t.Fatal("Qwen must use the configured npm executable")
-			}
-			if !containsSequence(plan.Workload, []string{"--package=@qwen-code/qwen-code@0.26.1", "--", "qwen", "--model", "local"}) {
+			if !slices.Equal(plan.Workload, []string{config.Tools.Node, tools.QwenInstallPath + "/node_modules/.bin/qwen", "--model", "local"}) {
 				t.Fatal(plan.Workload)
 			}
 		} else {
-			if !containsSequence(plan.Workload, []string{"--qwen-version", "0.26.1"}) {
-				t.Fatal("diagnostics must check the selected Qwen version")
+			if !slices.Equal(plan.Workload, []string{sandboxLauncherPath, string(ModeHealthCheckProbe), "/run-dir/host-canary"}) {
+				t.Fatal(plan.Workload)
 			}
 		}
 	}

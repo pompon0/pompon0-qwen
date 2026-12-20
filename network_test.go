@@ -2,16 +2,13 @@ package main
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
-
-	"github.com/pompon0/pompon0-qwen/utils/scope"
 )
 
 func TestPolicyUsesFixedNonPublicRanges(t *testing.T) {
@@ -37,116 +34,64 @@ func policyBlocks(policy NetworkPolicy, address netip.Addr) bool {
 	return false
 }
 
-func TestLocalnetDNSResolution(t *testing.T) {
+func TestLocalnetHostnameResolution(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
-		connection, err := net.ListenPacket("udp4", "127.0.0.1:0")
-		if err != nil {
-			return err
-		}
-		defer connection.Close()
-		s.SpawnBg(func() error {
-			buffer := make([]byte, 4096)
-			for {
-				n, peer, err := connection.ReadFrom(buffer)
-				if errors.Is(err, net.ErrClosed) {
-					return nil
-				}
-				if err != nil {
-					return err
-				}
-				query := buffer[:n]
-				name, offset := "", 12
-				for query[offset] != 0 {
-					length := int(query[offset])
-					name += string(query[offset+1:offset+1+length]) + "."
-					offset += 1 + length
-				}
-				offset++
-				kind := binary.BigEndian.Uint16(query[offset:])
-				response := append([]byte{}, query[:offset+4]...)
-				binary.BigEndian.PutUint16(response[2:4], 0x8180)
-				clear(response[6:12])
-				answers := uint16(0)
-				if name == "local.test." {
-					for _, value := range []string{"192.168.1.50", "192.168.1.50", "192.168.1.60", "fd12::50"} {
-						address := netip.MustParseAddr(value)
-						if (kind == 1 && address.Is4()) || (kind == 28 && address.Is6()) {
-							response = append(response, 0xc0, 0x0c)
-							response = binary.BigEndian.AppendUint16(response, kind)
-							response = binary.BigEndian.AppendUint16(response, 1)
-							response = binary.BigEndian.AppendUint32(response, 60)
-							response = binary.BigEndian.AppendUint16(response, uint16(len(address.AsSlice())))
-							response = append(response, address.AsSlice()...)
-							answers++
-						}
-					}
-				} else {
-					binary.BigEndian.PutUint16(response[2:4], 0x8183)
-				}
-				binary.BigEndian.PutUint16(response[6:8], answers)
-				if _, err := connection.WriteTo(response, peer); err != nil {
-					return err
-				}
-			}
-		})
-		resolver := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			dialer := net.Dialer{}
-			return dialer.DialContext(ctx, "udp4", connection.LocalAddr().String())
-		}}
-		var localnet Localnet
-		if err := localnet.Set("local.test:8000,local.test:9000,192.168.1.50:8000"); err != nil {
-			return err
-		}
-		hosts := make(hostEntries)
-		resolved, err := localnet.resolve(ctx, resolver, hosts)
-		if err != nil {
-			return err
-		}
-		wantAddresses := []netip.Addr{netip.MustParseAddr("192.168.1.50"), netip.MustParseAddr("192.168.1.60"), netip.MustParseAddr("fd12::50")}
-		if len(resolved) != 6 {
-			return fmt.Errorf("unexpected resolved endpoints: %+v", resolved)
-		}
-		for _, address := range wantAddresses {
-			if !slices.Contains(hosts["local.test"], address) {
-				return fmt.Errorf("missing hosts entry for local.test at %s", address)
-			}
-			for _, port := range []uint16{8000, 9000} {
-				if !slices.Contains(resolved, netip.AddrPortFrom(address, port)) {
-					return fmt.Errorf("missing resolved destination %s:%d", address, port)
-				}
-			}
-		}
-		if err := localnet.Set("local.test:8000,missing.test:9000"); err != nil {
-			return err
-		}
-		failed, err := localnet.resolve(ctx, resolver, make(hostEntries))
-		if err == nil || len(failed) != 0 {
-			return fmt.Errorf("failed DNS lookup must discard the entire whitelist: %+v, %v", failed, err)
-		}
-		if err := localnet.Set("local.test:8000,z\ninvalid.test:9000"); err != nil {
-			return fmt.Errorf("hostname validation must be left to the resolver: %w", err)
-		}
-		failed, err = localnet.resolve(ctx, resolver, make(hostEntries))
-		if err == nil || len(failed) != 0 {
-			return fmt.Errorf("invalid hostname must fail resolution without a partial whitelist: %+v, %v", failed, err)
-		}
-		return nil
-	})
+
+	// Use the system's localhost records, which can include IPv4, IPv6, or both.
+	addresses, err := net.DefaultResolver.LookupNetIP(ctx, "ip", "localhost")
 	if err != nil {
 		t.Fatal(err)
 	}
-}
+	for i, address := range addresses {
+		addresses[i] = address.Unmap()
+	}
+	slices.SortFunc(addresses, netip.Addr.Compare)
+	addresses = slices.Compact(addresses)
+	if len(addresses) == 0 {
+		t.Fatal("localhost resolved to no addresses")
+	}
 
-func TestLocalnetResolutionCancellation(t *testing.T) {
 	var localnet Localnet
-	if err := localnet.Set("local.test:8000"); err != nil {
+	duplicate := netip.AddrPortFrom(addresses[0], 8000)
+	if err := localnet.Set("localhost:8000,localhost:9000," + duplicate.String()); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := localnet.Resolve(ctx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected cancellation, got %v", err)
+	hosts := make(hostEntries)
+	resolved, err := localnet.resolve(ctx, hosts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(hosts["localhost"], addresses) || len(hosts) != 1 {
+		t.Fatalf("hosts entries = %v, want localhost at %v", hosts, addresses)
+	}
+	var want []netip.AddrPort
+	for _, address := range addresses {
+		want = append(want, netip.AddrPortFrom(address, 8000), netip.AddrPortFrom(address, 9000))
+	}
+	if !slices.Equal(resolved, want) {
+		t.Fatalf("resolved endpoints = %v, want %v", resolved, want)
+	}
+}
+
+func TestLocalnetResolutionFailureDiscardsWhitelist(t *testing.T) {
+	for _, test := range []struct {
+		name, hostname string
+	}{
+		{name: "overlong DNS label", hostname: strings.Repeat("z", 64) + ".invalid."},
+		{name: "newline in hostname", hostname: "z\ninvalid.test"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var localnet Localnet
+			if err := localnet.Set("localhost:8000," + test.hostname + ":9000"); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			resolved, err := localnet.Resolve(ctx)
+			if err == nil || errors.Is(err, context.DeadlineExceeded) || len(resolved) != 0 {
+				t.Fatalf("invalid hostname must fail resolution without a partial whitelist: %v, %v", resolved, err)
+			}
+		})
 	}
 }

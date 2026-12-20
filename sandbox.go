@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/rand"
 	"embed"
-	"encoding/csv"
 	"fmt"
 	"maps"
 	"os"
@@ -14,16 +13,17 @@ import (
 	"strings"
 	"text/template"
 
+	"github.com/pompon0/pompon0-qwen/tools"
 	"golang.org/x/sys/unix"
 )
 
 type containerName string
 
 type SandboxPlan struct {
-	PodmanDirectory string
-	Name            containerName
-	RunArguments    []string
-	Workload        []string
+	Podman       tools.Podman
+	Name         containerName
+	RunArguments []string
+	Workload     []string
 }
 
 // Use distinct guest IPs so a localnet host address remains reachable.
@@ -71,7 +71,10 @@ func runSandbox(ctx context.Context, invocation Args) error {
 		return fmt.Errorf("MkdirTemp(): %w", err)
 	}
 	defer os.RemoveAll(runDir)
-	if err := prepareQwenState(config.Home, config.stateDir()); err != nil {
+	if err := config.Tools.PrepareQwen(ctx, invocation.Version, filepath.Join(runDir, "qwen"), filepath.Join(config.Home, ".cache/qwen-box-npm")); err != nil {
+		return err
+	}
+	if err := tools.PrepareQwenState(config.Home, config.stateDir()); err != nil {
 		return err
 	}
 	if err := writeRunFiles(runDir, config.Home, invocation.Mode, config.Hosts); err != nil {
@@ -81,7 +84,7 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	if err != nil {
 		return err
 	}
-	return plan.Run(ctx, config.Tools, policy)
+	return plan.Run(ctx, policy)
 }
 
 // buildSandbox assembles the Podman arguments and the workload to run after setup.
@@ -104,6 +107,7 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	}
 	mounts := []mountSpec{
 		{"/usr", "/usr", false},
+		{filepath.Join(runDir, "qwen"), tools.QwenInstallPath, false},
 		{filepath.Join(runDir, "resolv.conf"), "/etc/resolv.conf", false},
 		{config.Project, config.Project, true},
 		// Give every tool a shared launcher-only cache at the conventional path.
@@ -115,19 +119,15 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	}
 	// Protect host configuration while leaving Qwen's sessions, logs, and
 	// refreshed credential copies writable in shared launcher-owned state.
-	for _, name := range qwenSharedConfiguration {
-		path := filepath.Join(config.Home, ".qwen", name)
-		if info, err := os.Lstat(path); err == nil {
-			if !info.Mode().IsRegular() && !info.IsDir() {
-				return SandboxPlan{}, fmt.Errorf("Qwen configuration %s must be a regular file or directory", path)
-			}
-			mounts = append(mounts, mountSpec{path, path, false})
-		} else if !os.IsNotExist(err) {
-			return SandboxPlan{}, fmt.Errorf("Lstat(Qwen configuration): %w", err)
-		}
+	paths, err := tools.QwenConfigPaths(config.Home)
+	if err != nil {
+		return SandboxPlan{}, err
+	}
+	for _, path := range paths {
+		mounts = append(mounts, mountSpec{path, path, false})
 	}
 	for _, mount := range mounts {
-		args = append(args, "--mount", bindMount(mount.source, mount.target, mount.writable))
+		args = append(args, "--mount", tools.BindMount(mount.source, mount.target, mount.writable))
 	}
 	// Share only the /etc inputs needed by host tools:
 	//   - ssl/certs and ca-certificates provide host CA trust material for TLS.
@@ -137,7 +137,7 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	// and user/group files are generated separately for the sandbox.
 	for _, path := range []string{"/etc/ssl/certs", "/etc/ca-certificates"} {
 		if _, err := os.Stat(path); err == nil {
-			args = append(args, "--mount", bindMount(path, path, false))
+			args = append(args, "--mount", tools.BindMount(path, path, false))
 		} else if !os.IsNotExist(err) {
 			return SandboxPlan{}, fmt.Errorf("Stat(%s): %w", path, err)
 		}
@@ -151,13 +151,13 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	if err != nil {
 		return SandboxPlan{}, fmt.Errorf("Executable(): %w", err)
 	}
-	args = append(args, "--mount", bindMount(launcher, sandboxLauncherPath, false))
+	args = append(args, "--mount", tools.BindMount(launcher, sandboxLauncherPath, false))
 	var workload []string
 	switch invocation.Mode {
 	case ModeQwen:
-		workload = config.Tools.qwenCommand(invocation.Version, invocation.Arguments)
+		workload = config.Tools.QwenCommand(invocation.Arguments)
 	case ModeHealthCheck:
-		workload = []string{sandboxLauncherPath, string(ModeHealthCheckProbe), "--qwen-version", invocation.Version.String(), filepath.Join(runDir, "host-canary")}
+		workload = []string{sandboxLauncherPath, string(ModeHealthCheckProbe), filepath.Join(runDir, "host-canary")}
 	default:
 		return SandboxPlan{}, fmt.Errorf("unknown sandbox mode %q", invocation.Mode)
 	}
@@ -168,21 +168,11 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	// the supervisor installs the firewall before starting Qwen via podman exec,
 	// then removes the container after Qwen exits.
 	args = append(args, "--", filepath.Join(runDir, "rootfs"), "/usr/bin/sleep", "infinity")
-	return SandboxPlan{PodmanDirectory: filepath.Join(runDir, "podman"), Name: name, RunArguments: args, Workload: workload}, nil
-}
-
-// bindMount encodes a single Podman bind mount as CSV so paths may contain commas.
-func bindMount(source, target string, writable bool) string {
-	var output strings.Builder
-	writer := csv.NewWriter(&output)
-	fields := []string{"type=bind", "src=" + source, "dst=" + target}
-	if !writable {
-		fields = append(fields, "ro=true")
+	podman, err := tools.NewPodman(config.Tools.Podman, filepath.Join(runDir, "podman"), config.Home)
+	if err != nil {
+		return SandboxPlan{}, err
 	}
-	// strings.Builder writes cannot fail. CSV preserves paths with commas/quotes.
-	_ = writer.Write(fields)
-	writer.Flush()
-	return strings.TrimSuffix(output.String(), "\n")
+	return SandboxPlan{Podman: podman, Name: name, RunArguments: args, Workload: workload}, nil
 }
 
 // writeRunFiles assembles the externally managed rootfs passed to Podman; it
@@ -194,7 +184,7 @@ func writeRunFiles(runDir, home string, mode Mode, hosts hostEntries) error {
 	root := filepath.Join(runDir, "rootfs")
 	// This is a mount skeleton, not an OS image. Executables and libraries come
 	// from read-only host mounts; project, cache, and shared Qwen state persist writes.
-	for _, directory := range []string{"usr", "etc", "dev", "proc", "sys", "tmp", "run", "opt/qwen-box-npm", filepath.Join(home, ".qwen")} {
+	for _, directory := range []string{"usr", "etc", "dev", "proc", "sys", "tmp", "run", tools.QwenInstallPath, filepath.Join(home, ".qwen")} {
 		if err := os.MkdirAll(filepath.Join(root, directory), 0o700); err != nil {
 			return fmt.Errorf("MkdirAll(%s): %w", directory, err)
 		}

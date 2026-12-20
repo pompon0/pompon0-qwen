@@ -13,6 +13,7 @@ import (
 	"slices"
 	"syscall"
 
+	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"github.com/spf13/pflag"
@@ -53,7 +54,8 @@ func main() {
 		case ModeQwen, ModeHealthCheck:
 			return runSandbox(ctx, args)
 		case ModeHealthCheckProbe:
-			return runHealthCheck(ctx, args.Version, args.Arguments[0], os.Stdout)
+			ctx := withLogger(ctx, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})))
+			return runHealthCheck(ctx, args.Arguments[0], os.Stdout)
 		case ModeNetworkSetup:
 			policy, err := readNetworkPolicy(os.Stdin)
 			if err != nil {
@@ -93,7 +95,7 @@ const (
 
 type Args struct {
 	Mode      Mode
-	Version   QwenVersion
+	Version   tools.QwenVersion
 	Localnet  Localnet
 	Arguments []string
 }
@@ -201,7 +203,7 @@ The host resolves endpoint names before startup and writes them to sandbox /etc/
 Other local network exceptions require --localnet; Qwen settings and arguments cannot grant them.
 
 Requires Podman, crun, Node.js, and npm.
-npm installs and caches the selected Qwen version at runtime inside the sandbox.
+npm prepares the selected Qwen version on the host before the sandbox starts.
 Launcher runs share writable Qwen state and caches, separately from manual runs.
 Selected host ~/.qwen configuration entries are mounted read-only.
 Configuration and packaging: https://github.com/pompon0/pompon0-qwen#readme

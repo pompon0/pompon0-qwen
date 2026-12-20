@@ -3,11 +3,12 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/pompon0/pompon0-qwen/tools"
 )
 
 // Config holds host paths and tools used to build sandbox mounts and environment.
@@ -24,7 +25,7 @@ type Config struct {
 	//   - Home/.qwen/<creds> -> Home/.qwen/<creds> [copy]: qwen initial oauth credentials
 	//   - HOME and the generated passwd entry: the same resolved home path.
 	Home  string
-	Tools Tools // Host executables used to create and supervise the sandbox.
+	Tools tools.Tools // Host executables used to create and supervise the sandbox.
 }
 
 func (c Config) stateDir() string { return filepath.Join(c.Home, ".local/state/qwen-box") }
@@ -81,16 +82,13 @@ func discoverConfig(ctx context.Context, localnet Localnet) (Config, error) {
 		return c, err
 	}
 	c.WorkingDirectory = cwd
-	c.Tools, err = discoverTools()
+	c.Tools, err = tools.Discover()
 	if err != nil {
 		return c, err
 	}
 	c.Hosts = make(hostEntries)
-	c.Localnet, err = localnet.resolve(ctx, net.DefaultResolver, c.Hosts)
+	c.Localnet, err = localnet.resolve(ctx, c.Hosts)
 	if err != nil {
-		return c, err
-	}
-	if err := c.Hosts.resolveWorkload(ctx, os.Getenv("OPENAI_BASE_URL")); err != nil {
 		return c, err
 	}
 	// Share Qwen runtime state across launcher executions and repositories.
@@ -109,24 +107,6 @@ func discoverConfig(ctx context.Context, localnet Localnet) (Config, error) {
 		return c, fmt.Errorf("MkdirAll(cache): %w", err)
 	}
 	return c, nil
-}
-
-// discoverTools verifies the executables at the system paths shared with the sandbox.
-func discoverTools() (Tools, error) {
-	// Our Arch dependencies install these executables at package-owned /usr/bin
-	// paths, preserved inside the sandbox by the read-only /usr mount.
-	t := Tools{
-		Podman: "/usr/bin/podman",
-		Node:   "/usr/bin/node",
-		NPM:    "/usr/bin/npm",
-	}
-	for _, path := range []string{t.Podman, t.Node, t.NPM} {
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			return Tools{}, fmt.Errorf("missing executable %s; see help", path)
-		}
-	}
-	return t, nil
 }
 
 // inside reports whether path is equal to or below parent by path components.

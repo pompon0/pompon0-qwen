@@ -1,4 +1,4 @@
-package main
+package tools
 
 import (
 	"os"
@@ -16,7 +16,7 @@ func TestPrivateQwenCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := prepareQwenState(home, state); err != nil {
+	if err := PrepareQwenState(home, state); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"oauth_creds.json", "mcp-oauth-tokens.json"} {
@@ -31,7 +31,7 @@ func TestPrivateQwenCredentials(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := prepareQwenState(home, state); err != nil {
+	if err := PrepareQwenState(home, state); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range []string{"oauth_creds.json", "mcp-oauth-tokens.json"} {
@@ -59,7 +59,7 @@ func TestPrivateQwenCredentialsDoNotFollowDestinationSymlinks(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(state, "oauth_creds.json")); err != nil {
 		t.Fatal(err)
 	}
-	if err := prepareQwenState(home, state); err != nil {
+	if err := PrepareQwenState(home, state); err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(target); err != nil || string(data) != "untouched" {
@@ -69,10 +69,10 @@ func TestPrivateQwenCredentialsDoNotFollowDestinationSymlinks(t *testing.T) {
 
 func TestPrivateQwenStateWithoutHostConfiguration(t *testing.T) {
 	home, state := t.TempDir(), t.TempDir()
-	if err := prepareQwenState(home, state); err != nil {
+	if err := PrepareQwenState(home, state); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyWritableDirectory(state); err != nil {
+	if err := os.WriteFile(filepath.Join(state, "session"), []byte("session"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".qwen")); !os.IsNotExist(err) {

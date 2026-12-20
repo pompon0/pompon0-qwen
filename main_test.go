@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pompon0/pompon0-qwen/tools"
 )
 
 func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
@@ -139,7 +141,7 @@ func TestLauncherHelp(t *testing.T) {
 func TestQwenVersionSelection(t *testing.T) {
 	for _, test := range []struct {
 		arguments []string
-		version   QwenVersion
+		version   tools.QwenVersion
 		mode      Mode
 		forwarded []string
 	}{

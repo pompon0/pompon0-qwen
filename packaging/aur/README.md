@@ -7,9 +7,10 @@ the upstream commit count and abbreviated commit ID.
 
 The package installs `/usr/bin/qwen-box` and its documentation. Pacman
 manages the launcher and its sandbox dependencies, including crun, Node.js 22 or later,
-and npm. Qwen Code is fetched at runtime by npm inside the sandbox, using
-`--qwen-version` (default `latest`) to select a release or dist-tag. npm caches
-installations in `~/.cache/qwen-box/npm`, shared only across launcher runs.
+and npm. Before starting the sandbox, the launcher installs the release or
+dist-tag selected by `--qwen-version` (default `latest`) with lifecycle scripts
+disabled. npm caches downloads in `~/.cache/qwen-box-npm` across launcher runs.
+The launcher mounts the prepared Qwen installation read-only.
 The host's `~/.cache/qwen-box` backs the sandbox's entire `~/.cache`, including
 Go build and module caches. No existing Qwen installation or nvm runtime is
 required. The package does not run npm, initialize Git
@@ -27,6 +28,7 @@ Runtime mounting structure:
 - Host `/usr` → sandbox `/usr`: read-only programs and libraries.
 - Host `/dev/net/tun` → sandbox `/dev/net/tun` via Podman’s device option.
 - Launcher executable → sandbox `/opt/qwen-box`: read-only launcher and health-check.
+- Per-launch Qwen installation → sandbox `/opt/qwen-code`: read-only package and dependencies.
 - `/tmp/qwen-box-run-*/rootfs/` → sandbox `/`: a temporary skeleton passed
   to Podman with `--rootfs`, without building or downloading an image.
 - Fresh tmpfs mounts → sandbox `/tmp` and `/run`: writable temporary files.
