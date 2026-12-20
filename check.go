@@ -26,6 +26,7 @@ type capabilityMask uint64
 
 var checkedCapabilities = [...]capabilityKind{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"}
 
+// runHealthCheck checks sandbox isolation, tool startup, and network access from inside the container.
 func runHealthCheck(ctx context.Context, version QwenVersion, canary string, output io.Writer) error {
 	if _, err := os.Stat(canary); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
@@ -49,7 +50,7 @@ func runHealthCheck(ctx context.Context, version QwenVersion, canary string, out
 	if err != nil {
 		return err
 	}
-	if err := verifyChildUserNamespace(ctx); err != nil {
+	if err := tryRunChildNS(ctx); err != nil {
 		return err
 	}
 	cwd, err := os.Getwd()
@@ -76,10 +77,11 @@ func runHealthCheck(ctx context.Context, version QwenVersion, canary string, out
 		return err
 	}
 	fmt.Fprintln(output, "PASS: denied destination rejected; public TCP works.")
-	fmt.Fprintln(output, "PASS: host canary hidden; /usr read-only; writable project/cache/private Qwen state; no capabilities in the sandbox; child user namespaces work.")
+	fmt.Fprintln(output, "PASS: host canary hidden; /usr read-only; writable project/cache/private Qwen state; no capabilities in the sandbox; child user and network namespaces work.")
 	return nil
 }
 
+// verifyCapabilities requires all five capability masks in /proc/self/status to be present and zero.
 func verifyCapabilities(status io.Reader) error {
 	seen := make(map[capabilityKind]capabilityMask, len(checkedCapabilities))
 	scanner := bufio.NewScanner(status)
@@ -115,24 +117,24 @@ func verifyCapabilities(status io.Reader) error {
 	return nil
 }
 
-func verifyChildUserNamespace(ctx context.Context) error {
-	// Probe in a child created in a new user namespace, rather than changing
-	// namespaces on a thread owned by Go's multithreaded runtime.
+// tryRunChildNS starts a probe in new user and network namespaces with a single UID and GID mapping.
+func tryRunChildNS(ctx context.Context) error {
 	// unshare(CLONE_NEWUSER) requires a single-threaded process, so testing it
 	// directly could fail because of Go's runtime instead of sandbox restrictions.
 	cmd := exec.CommandContext(ctx, "/usr/bin/true")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:                 unix.CLONE_NEWUSER,
+		Cloneflags:                 unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
 	}
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("create child user namespace with a single-ID map: %w", err)
+		return fmt.Errorf("create child user and network namespaces with a single-ID map: %w", err)
 	}
 	return nil
 }
 
+// verifyWritableDirectory probes write access with a temporary file.
 func verifyWritableDirectory(path string) error {
 	file, err := os.CreateTemp(path, ".qwen-health-check-*")
 	if err != nil {
@@ -150,6 +152,7 @@ var publicIPv6ProbeAddress = netip.MustParseAddrPort("[2606:4700:4700::1111]:443
 
 var publicProbeAddress = netip.MustParseAddrPort("1.1.1.1:443")
 
+// probeTCP checks that a TCP connection can be established and closes it immediately.
 func probeTCP(ctx context.Context, address netip.AddrPort) error {
 	dialer := net.Dialer{Timeout: 8 * time.Second}
 	connection, err := dialer.DialContext(ctx, "tcp", address.String())
@@ -159,6 +162,7 @@ func probeTCP(ctx context.Context, address netip.AddrPort) error {
 	return connection.Close()
 }
 
+// verifyEgress checks blocked destinations in both IP families and requires public access in at least one.
 func verifyEgress(ctx context.Context, probe tcpProbe) error {
 	for _, address := range []netip.AddrPort{deniedProbeAddress, deniedIPv6ProbeAddress} {
 		err := probe(ctx, address)

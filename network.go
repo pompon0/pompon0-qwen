@@ -18,6 +18,7 @@ const npmRegistryHost = "registry.npmjs.org"
 
 type hostEntries map[string][]netip.Addr
 
+// resolve accepts literal addresses and caches DNS results for the sandbox hosts file.
 func (hosts hostEntries) resolve(ctx context.Context, resolver *net.Resolver, host string) ([]netip.Addr, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -48,6 +49,7 @@ func (hosts hostEntries) resolve(ctx context.Context, resolver *net.Resolver, ho
 	return addresses, nil
 }
 
+// resolveWorkload seeds the hosts file with npm and Qwen provider endpoints.
 func (hosts hostEntries) resolveWorkload(ctx context.Context, baseURL string) error {
 	if _, err := hosts.resolve(ctx, net.DefaultResolver, npmRegistryHost); err != nil {
 		return err
@@ -68,6 +70,7 @@ func (hosts hostEntries) resolveWorkload(ctx context.Context, baseURL string) er
 // Qwen settings cannot add entries.
 type Localnet []tcp.HostPort
 
+// Set parses, normalizes, and deduplicates the endpoints passed to --localnet.
 func (localnet *Localnet) Set(value string) error {
 	var endpoints Localnet
 	if value != "" {
@@ -107,10 +110,12 @@ func (localnet Localnet) String() string {
 
 func (Localnet) Type() string { return "host:port,..." }
 
+// Resolve expands the configured exceptions into IP address and port pairs.
 func (localnet Localnet) Resolve(ctx context.Context) ([]netip.AddrPort, error) {
 	return localnet.resolve(ctx, net.DefaultResolver, make(hostEntries))
 }
 
+// resolve shares DNS results between the firewall exceptions and the sandbox hosts file.
 func (localnet Localnet) resolve(ctx context.Context, resolver *net.Resolver, hosts hostEntries) ([]netip.AddrPort, error) {
 	var result []netip.AddrPort
 	for _, endpoint := range localnet {

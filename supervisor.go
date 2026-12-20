@@ -33,6 +33,7 @@ func (plan SandboxPlan) Run(ctx context.Context, tools Tools, policy NetworkPoli
 	return plan.runContainer(ctx, podman, policy)
 }
 
+// runContainer starts the container, applies the firewall, and reaps the workload before cleanup.
 func (plan SandboxPlan) runContainer(ctx context.Context, podman podmanRun, policy NetworkPolicy) (err error) {
 	// Cleanup also covers partial create/setup failures. Killing an attached
 	// Podman CLI alone does not guarantee that its container has stopped.
@@ -76,6 +77,7 @@ func (plan SandboxPlan) runContainer(ctx context.Context, podman podmanRun, poli
 	return nil
 }
 
+// installFirewall passes the policy to the trusted setup command in Podman's rootless user namespace.
 func (plan SandboxPlan) installFirewall(ctx context.Context, podman podmanRun, policy NetworkPolicy) error {
 	var input bytes.Buffer
 	if err := json.NewEncoder(&input).Encode(policy); err != nil {

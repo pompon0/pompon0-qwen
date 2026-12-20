@@ -45,6 +45,7 @@ type sandboxFileData struct {
 	Hosts hostEntries
 }
 
+// writeSandboxFile renders the template named for the destination's basename.
 func writeSandboxFile(path string, data sandboxFileData) error {
 	var content bytes.Buffer
 	if err := sandboxTemplates.ExecuteTemplate(&content, filepath.Base(path)+".tmpl", data); err != nil {
@@ -83,6 +84,7 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	return plan.Run(ctx, config.Tools, policy)
 }
 
+// buildSandbox assembles the Podman arguments and the workload to run after setup.
 func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, error) {
 	name := containerName("qwen-box-" + strings.ToLower(rand.Text()))
 	args := []string{
@@ -169,6 +171,7 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 	return SandboxPlan{PodmanDirectory: filepath.Join(runDir, "podman"), Name: name, RunArguments: args, Workload: workload}, nil
 }
 
+// bindMount encodes a single Podman bind mount as CSV so paths may contain commas.
 func bindMount(source, target string, writable bool) string {
 	var output strings.Builder
 	writer := csv.NewWriter(&output)
@@ -218,6 +221,7 @@ func writeRunFiles(runDir, home string, mode Mode, hosts hostEntries) error {
 	return nil
 }
 
+// interactiveArguments requests a TTY only when both stdin and stdout are terminals.
 func interactiveArguments() []string {
 	args := []string{"--interactive"}
 	if _, err := unix.IoctlGetTermios(int(os.Stdin.Fd()), unix.TCGETS); err == nil {

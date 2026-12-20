@@ -49,6 +49,7 @@ type podmanRun struct {
 	directory  string
 }
 
+// command supplies the runtime, storage paths, and environment shared by every Podman call for this run.
 func (p podmanRun) command(ctx context.Context, args ...string) *exec.Cmd {
 	options := []string{
 		"--remote=false", "--runtime=crun", "--cgroup-manager=cgroupfs", "--storage-driver=vfs",
@@ -63,6 +64,7 @@ func (p podmanRun) command(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// run executes a time-limited Podman control command and returns trimmed stdout.
 func (p podmanRun) run(ctx context.Context, input io.Reader, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, controlTimeout)
 	defer cancel()
@@ -76,6 +78,7 @@ func (p podmanRun) run(ctx context.Context, input io.Reader, args ...string) (st
 	return strings.TrimSpace(output.String()), nil
 }
 
+// qwenCommand builds the npm invocation and forwards the workload arguments to Qwen.
 func (t Tools) qwenCommand(version QwenVersion, arguments []string) []string {
 	// Keep package discovery outside the project without changing Qwen's working
 	// directory. npm installs missing packages in the launcher-only shared cache
@@ -127,6 +130,7 @@ func prepareQwenState(home, state string) error {
 	return nil
 }
 
+// seedQwenCredential publishes a host credential only if the private copy is absent.
 func seedQwenCredential(host, private *os.Root, name string) error {
 	path := filepath.Join(".qwen", name)
 	info, err := host.Lstat(path)

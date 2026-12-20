@@ -68,6 +68,7 @@ var blockedPrefixes = func() []netip.Prefix {
 	return blocked
 }()
 
+// newNetworkPolicy combines the fixed blocked prefixes with the caller's endpoint exceptions.
 func newNetworkPolicy(localnet []netip.AddrPort) NetworkPolicy {
 	return NetworkPolicy{Blocked: blockedPrefixes, Localnet: localnet}
 }
@@ -126,6 +127,7 @@ func readNetworkPolicy(input io.Reader) (NetworkPolicy, error) {
 	return policy, nil
 }
 
+// outputRules allows local exceptions before rejecting blocked destination ranges.
 func (policy NetworkPolicy) outputRules() [][]expr.Any {
 	// Traffic routed to lo stays in the namespace, including nftables
 	// reject replies addressed to the sandbox's own interface addresses.
@@ -183,14 +185,17 @@ func inputRules() [][]expr.Any {
 	return rules
 }
 
+// accept appends an accept verdict after the supplied match expressions.
 func accept(expressions ...expr.Any) []expr.Any {
 	return append(expressions, &expr.Verdict{Kind: expr.VerdictAccept})
 }
 
+// metaEquals matches an nftables packet metadata field against raw bytes.
 func metaEquals(key expr.MetaKey, data []byte) []expr.Any {
 	return []expr.Any{&expr.Meta{Key: key, Register: 1}, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: data}}
 }
 
+// payloadEquals matches packet bytes at an offset relative to the given header.
 func payloadEquals(base expr.PayloadBase, offset uint32, data []byte) []expr.Any {
 	return []expr.Any{
 		&expr.Payload{DestRegister: 1, Base: base, Offset: offset, Len: uint32(len(data))},
@@ -198,6 +203,7 @@ func payloadEquals(base expr.PayloadBase, offset uint32, data []byte) []expr.Any
 	}
 }
 
+// destinationMatches matches the packet family and destination prefix.
 func destinationMatches(prefix netip.Prefix) []expr.Any {
 	address := prefix.Masked().Addr()
 	family, offset := byte(unix.NFPROTO_IPV6), uint32(24)
@@ -214,6 +220,7 @@ func destinationMatches(prefix netip.Prefix) []expr.Any {
 	return append(expressions, &expr.Cmp{Op: expr.CmpOpEq, Register: 1, Data: data})
 }
 
+// icmpv6Rule accepts the given ICMPv6 type and can require a hop limit of 255.
 func icmpv6Rule(kind ipv6.ICMPType, requireLinkHopLimit bool) []expr.Any {
 	expressions := metaEquals(expr.MetaKeyNFPROTO, []byte{unix.NFPROTO_IPV6})
 	expressions = append(expressions, metaEquals(expr.MetaKeyL4PROTO, []byte{unix.IPPROTO_ICMPV6})...)

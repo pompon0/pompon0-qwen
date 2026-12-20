@@ -279,7 +279,8 @@ launcher cache, and shared launcher Qwen state remain writable. Podman supplies
 private PID/IPC/UTS/network namespaces, an init process, a read-only root
 filesystem, and its standard seccomp restrictions.
 All workload capabilities are dropped in the sandbox user namespace. The
-workload can create a child user namespace and map its own UID and GID there.
+workload can create a child user namespace with its own network namespace and
+map its UID and GID there.
 
 The launcher renders `/etc/hosts` with localhost and endpoint entries,
 `/etc/hostname` with `qwen-box`, and minimal `/etc/passwd` and `/etc/group`

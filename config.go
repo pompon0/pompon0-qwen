@@ -111,6 +111,7 @@ func discoverConfig(ctx context.Context, localnet Localnet) (Config, error) {
 	return c, nil
 }
 
+// discoverTools verifies the executables at the system paths shared with the sandbox.
 func discoverTools() (Tools, error) {
 	// Our Arch dependencies install these executables at package-owned /usr/bin
 	// paths, preserved inside the sandbox by the read-only /usr mount.
@@ -128,11 +129,13 @@ func discoverTools() (Tools, error) {
 	return t, nil
 }
 
+// inside reports whether path is equal to or below parent by path components.
 func inside(path, parent string) bool {
 	relative, err := filepath.Rel(parent, path)
 	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
 }
 
+// findProjectRoot finds the nearest ancestor with a valid Git marker below the filesystem root.
 func findProjectRoot(cwd string) (string, error) {
 	for candidate := cwd; candidate != filepath.Dir(candidate); candidate = filepath.Dir(candidate) {
 		marker := filepath.Join(candidate, ".git")

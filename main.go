@@ -98,6 +98,7 @@ type Args struct {
 	Arguments []string
 }
 
+// parseArgs separates launcher options from the opaque Qwen arguments after --.
 func parseArgs(arguments []string) (Args, error) {
 	result := Args{Mode: ModeQwen, Version: "latest"}
 	flags := pflag.NewFlagSet("qwen-box", pflag.ContinueOnError)
@@ -175,6 +176,7 @@ func parseArgs(arguments []string) (Args, error) {
 	return result, nil
 }
 
+// printHelp writes general usage or help for the requested command.
 func printHelp(output io.Writer, arguments []string) error {
 	text := `Run Qwen Code in a rootless Linux sandbox from a Git repository.
 

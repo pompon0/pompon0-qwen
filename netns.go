@@ -12,6 +12,7 @@ import (
 
 type containerPID int
 
+// parseContainerPID accepts a positive decimal PID that fits in a signed 32-bit integer.
 func parseContainerPID(s string) (containerPID, error) {
 	pid, err := strconv.ParseUint(s, 10, 31)
 	if err != nil || pid == 0 {

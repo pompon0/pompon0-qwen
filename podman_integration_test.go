@@ -216,7 +216,7 @@ func TestPodmanProbe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyChildUserNamespace(t.Context()); err != nil {
+	if err := tryRunChildNS(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var filesystem unix.Statfs_t
