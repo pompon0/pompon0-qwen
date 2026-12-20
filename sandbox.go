@@ -7,6 +7,7 @@ import (
 	"embed"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,7 +43,7 @@ type sandboxFileData struct {
 	Home  string
 	UID   int
 	GID   int
-	Hosts hostEntries
+	Hosts map[string][]netip.Addr
 }
 
 // writeSandboxFile renders the template named for the destination's basename.
@@ -65,7 +66,7 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	if err != nil {
 		return err
 	}
-	policy := newNetworkPolicy(config.Localnet)
+	policy := NetworkPolicy{Blocked: localPrefixes, Allowed: config.Localnet}
 	runDir, err := os.MkdirTemp("/tmp", "qwen-box-run-")
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(): %w", err)
@@ -180,7 +181,7 @@ func buildSandbox(config Config, invocation Args, runDir string) (SandboxPlan, e
 // /usr symlinks, and generated hosts/hostname/passwd/group and lookup files.
 // Podman overlays separate writable tmpfs mounts on /tmp and /run, so their contents do
 // not live in this skeleton. The diagnostic host-canary stays outside rootfs.
-func writeRunFiles(runDir, home string, mode Mode, hosts hostEntries) error {
+func writeRunFiles(runDir, home string, mode Mode, hosts map[string][]netip.Addr) error {
 	root := filepath.Join(runDir, "rootfs")
 	// This is a mount skeleton, not an OS image. Executables and libraries come
 	// from read-only host mounts; project, cache, and shared Qwen state persist writes.

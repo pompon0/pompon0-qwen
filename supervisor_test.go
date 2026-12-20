@@ -73,7 +73,10 @@ func testPlan(podman tools.Podman, workload ...string) SandboxPlan {
 func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "/another/runtime")
 	podman, directory := fakePodman(t)
-	policy := newNetworkPolicy([]netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:11434"), netip.MustParseAddrPort("[fd12::50]:8000")})
+	policy := NetworkPolicy{
+		Blocked: localPrefixes,
+		Allowed: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:11434"), netip.MustParseAddrPort("[fd12::50]:8000")},
+	}
 	err := testPlan(podman, "/bin/bash", "-c", "test -f '"+filepath.Join(directory, "rules")+"' || exit 99; exit 23").Run(t.Context(), policy)
 	if code, ok := errors.AsType[codeError](err); !ok || code.exitCode() != 23 {
 		t.Fatalf("expected workload status 23, got %v", err)
@@ -89,7 +92,7 @@ func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
 	if err := json.Unmarshal(data, &received); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(received.Blocked, policy.Blocked) || !slices.Equal(received.Localnet, policy.Localnet) {
+	if !slices.Equal(received.Blocked, policy.Blocked) || !slices.Equal(received.Allowed, policy.Allowed) {
 		t.Fatalf("setup received a different policy: %+v", received)
 	}
 }

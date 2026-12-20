@@ -75,9 +75,8 @@ func TestLauncherRejectsEndpointFlags(t *testing.T) {
 func TestLocalnetFlag(t *testing.T) {
 	for _, arguments := range [][]string{
 		{"--localnet=192.168.1.50:11434,[fd12::50]:8000"},
-		{"qwen", "--localnet", "192.168.1.50:11434,[fd12::50]:8000"},
+		{"qwen", "--localnet", "192.168.1.50:11434,[FD12::50]:8000"},
 		{"--localnet=192.168.1.50:11434,[fd12::50]:8000", "health-check"},
-		{"--localnet", " [::ffff:192.168.1.50]:11434,192.168.1.50:11434,[fd12::50]:8000 "},
 	} {
 		got, err := parseArgs(arguments)
 		if err != nil || got.Localnet.String() != "192.168.1.50:11434,[fd12::50]:8000" {
@@ -85,7 +84,7 @@ func TestLocalnetFlag(t *testing.T) {
 		}
 	}
 	got, err := parseArgs([]string{"--localnet=Model.TEST:8000,192.168.1.50:11434"})
-	if err != nil || got.Localnet.String() != "192.168.1.50:11434,model.test:8000" {
+	if err != nil || got.Localnet.String() != "model.test:8000,192.168.1.50:11434" {
 		t.Fatalf("DNS localnet entry: %+v, %v", got, err)
 	}
 	for _, arguments := range [][]string{{}, {"--localnet="}, {"--", "--localnet=192.168.1.50:11434"}} {

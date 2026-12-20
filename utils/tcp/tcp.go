@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"strconv"
+	"strings"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -146,13 +147,16 @@ type HostPort struct {
 	Port     uint16
 }
 
-// Verify checks that the hostname is nonempty and within the size limit, and the port is nonzero.
+// Verify checks the hostname size, rejects IPv6 zones, and requires a nonzero port.
 func (hp HostPort) Verify() error {
 	if hp.Hostname == "" {
 		return fmt.Errorf("hostname: empty")
 	}
 	if len(hp.Hostname) > MaxHostnameLen {
 		return fmt.Errorf("hostname: %d bytes exceeds %d", len(hp.Hostname), MaxHostnameLen)
+	}
+	if address, err := netip.ParseAddr(hp.Hostname); err == nil && address.Zone() != "" {
+		return fmt.Errorf("hostname: IPv6 zones are unsupported")
 	}
 	if hp.Port == 0 {
 		return fmt.Errorf("port: zero")
@@ -179,6 +183,7 @@ func (hp *HostPort) UnmarshalText(b []byte) error {
 	return nil
 }
 
+// ParseHostPort parses a host and numeric port and lowercases the host.
 func ParseHostPort(hp string) (HostPort, error) {
 	h, p, err := net.SplitHostPort(hp)
 	if err != nil {
@@ -188,13 +193,14 @@ func ParseHostPort(hp string) (HostPort, error) {
 	if err != nil {
 		return HostPort{}, err
 	}
-	addr := HostPort{Hostname: h, Port: uint16(port)}
+	addr := HostPort{Hostname: strings.ToLower(h), Port: uint16(port)}
 	if err := addr.Verify(); err != nil {
 		return HostPort{}, err
 	}
 	return addr, nil
 }
 
+// Resolve returns addresses for the endpoint using native IPv4 and IPv6 forms.
 func (hp HostPort) Resolve(ctx context.Context) ([]netip.AddrPort, error) {
 	if err := hp.Verify(); err != nil {
 		return nil, err
@@ -209,7 +215,7 @@ func (hp HostPort) Resolve(ctx context.Context) ([]netip.AddrPort, error) {
 		if !ok {
 			return nil, fmt.Errorf("LookupIP() returned invalid ip address")
 		}
-		addrs[i] = netip.AddrPortFrom(ip, hp.Port)
+		addrs[i] = netip.AddrPortFrom(ip.Unmap(), hp.Port)
 	}
 	return addrs, nil
 }

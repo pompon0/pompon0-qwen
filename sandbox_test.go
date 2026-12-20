@@ -97,7 +97,7 @@ func TestPodmanPlan(t *testing.T) {
 
 func TestMinimalRootfs(t *testing.T) {
 	directory := t.TempDir()
-	if err := writeRunFiles(directory, "/host/home", ModeQwen, hostEntries{}); err != nil {
+	if err := writeRunFiles(directory, "/host/home", ModeQwen, nil); err != nil {
 		t.Fatal(err)
 	}
 	root := filepath.Join(directory, "rootfs")
@@ -133,7 +133,7 @@ func TestMinimalRootfs(t *testing.T) {
 
 func TestHealthCheckCreatesHostCanary(t *testing.T) {
 	directory := t.TempDir()
-	if err := writeRunFiles(directory, "/host/home", ModeHealthCheck, hostEntries{}); err != nil {
+	if err := writeRunFiles(directory, "/host/home", ModeHealthCheck, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(directory, "host-canary")); err != nil {

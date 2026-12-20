@@ -16,65 +16,58 @@ import (
 
 // NetworkPolicy describes the destinations permitted by the supervisor.
 type NetworkPolicy struct {
-	Blocked  []netip.Prefix
-	Localnet []netip.AddrPort
+	Blocked []netip.Prefix
+	Allowed []netip.AddrPort // Explicit destination exceptions to Blocked.
 }
 
-// The blacklist is fixed: publicly routable host and LAN addresses are treated
+// localPrefixes contains fixed local and special-use ranges. Publicly routable host and LAN addresses are treated
 // like other public destinations, without inspecting host interfaces or routes.
-// Initialized once, including NAT64 counterparts, and read-only thereafter.
-var blockedPrefixes = func() []netip.Prefix {
-	blocked := []netip.Prefix{
-		netip.MustParsePrefix("0.0.0.0/8"),
-		netip.MustParsePrefix("10.0.0.0/8"),
-		netip.MustParsePrefix("100.64.0.0/10"),
-		netip.MustParsePrefix("127.0.0.0/8"),
-		netip.MustParsePrefix("169.254.0.0/16"),
-		netip.MustParsePrefix("172.16.0.0/12"),
-		netip.MustParsePrefix("192.0.0.0/24"),
-		netip.MustParsePrefix("192.0.2.0/24"),
-		netip.MustParsePrefix("192.88.99.0/24"),
-		netip.MustParsePrefix("192.168.0.0/16"),
-		netip.MustParsePrefix("198.18.0.0/15"),
-		netip.MustParsePrefix("198.51.100.0/24"),
-		netip.MustParsePrefix("203.0.113.0/24"),
-		netip.MustParsePrefix("224.0.0.0/4"),
-		netip.MustParsePrefix("240.0.0.0/4"),
-		netip.MustParsePrefix("::/96"),
-		netip.MustParsePrefix("::ffff:0:0/96"),
-		netip.MustParsePrefix("64:ff9b:1::/48"),
-		netip.MustParsePrefix("100::/64"),
-		netip.MustParsePrefix("100:0:0:1::/64"),
-		netip.MustParsePrefix("2001::/23"),
-		netip.MustParsePrefix("2001:db8::/32"),
-		netip.MustParsePrefix("2002::/16"),
-		netip.MustParsePrefix("3fff::/20"),
-		netip.MustParsePrefix("5f00::/16"),
-		netip.MustParsePrefix("fc00::/7"),
-		netip.MustParsePrefix("fe80::/10"),
-		netip.MustParsePrefix("fec0::/10"),
-		netip.MustParsePrefix("ff00::/8"),
-	}
-	// The well-known NAT64 prefix embeds IPv4 in its final 32 bits. Apply the
-	// same blocks there so IPv6 translation cannot bypass IPv4 restrictions.
-	for _, prefix := range blocked {
-		if prefix.Addr().Is4() {
-			address := netip.MustParseAddr("64:ff9b::").As16()
-			ipv4 := prefix.Addr().As4()
-			copy(address[12:], ipv4[:])
-			blocked = append(blocked, netip.PrefixFrom(netip.AddrFrom16(address), 96+prefix.Bits()))
+// This list is read-only.
+var localPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),
+	netip.MustParsePrefix("10.0.0.0/8"),
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("127.0.0.0/8"),
+	netip.MustParsePrefix("169.254.0.0/16"),
+	netip.MustParsePrefix("172.16.0.0/12"),
+	netip.MustParsePrefix("192.0.0.0/24"),
+	netip.MustParsePrefix("192.0.2.0/24"),
+	netip.MustParsePrefix("192.88.99.0/24"),
+	netip.MustParsePrefix("192.168.0.0/16"),
+	netip.MustParsePrefix("198.18.0.0/15"),
+	netip.MustParsePrefix("198.51.100.0/24"),
+	netip.MustParsePrefix("203.0.113.0/24"),
+	netip.MustParsePrefix("224.0.0.0/4"),
+	netip.MustParsePrefix("240.0.0.0/4"),
+	netip.MustParsePrefix("::/96"),
+	netip.MustParsePrefix("::ffff:0:0/96"),
+	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("100::/64"),
+	netip.MustParsePrefix("100:0:0:1::/64"),
+	netip.MustParsePrefix("2001::/23"),
+	netip.MustParsePrefix("2001:db8::/32"),
+	netip.MustParsePrefix("2002::/16"),
+	netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("5f00::/16"),
+	netip.MustParsePrefix("fc00::/7"),
+	netip.MustParsePrefix("fe80::/10"),
+	netip.MustParsePrefix("fec0::/10"),
+	netip.MustParsePrefix("ff00::/8"),
+}
+
+// Install validates and applies the egress policy before the workload starts.
+func (policy NetworkPolicy) Install() error {
+	for _, prefix := range policy.Blocked {
+		if !prefix.IsValid() || prefix.Addr().Zone() != "" {
+			return fmt.Errorf("invalid blocked prefix %s", prefix)
 		}
 	}
-	return blocked
-}()
+	for _, ap := range policy.Allowed {
+		if !ap.IsValid() || ap.Port() == 0 || ap.Addr().Zone() != "" {
+			return fmt.Errorf("invalid allowed endpoint %s", ap)
+		}
+	}
 
-// newNetworkPolicy combines the fixed blocked prefixes with the caller's endpoint exceptions.
-func newNetworkPolicy(localnet []netip.AddrPort) NetworkPolicy {
-	return NetworkPolicy{Blocked: blockedPrefixes, Localnet: localnet}
-}
-
-// Install applies the egress policy before the workload starts.
-func (policy NetworkPolicy) Install() error {
 	connection, err := nftables.New()
 	if err != nil {
 		return fmt.Errorf("nftables.New(): %w", err)
@@ -114,16 +107,6 @@ func readNetworkPolicy(input io.Reader) (NetworkPolicy, error) {
 	if err := decoder.Decode(&policy); err != nil {
 		return NetworkPolicy{}, fmt.Errorf("decode firewall policy: %w", err)
 	}
-	for _, prefix := range policy.Blocked {
-		if !prefix.IsValid() || prefix.Addr().Zone() != "" {
-			return NetworkPolicy{}, fmt.Errorf("invalid blocked prefix %s", prefix)
-		}
-	}
-	for _, endpoint := range policy.Localnet {
-		if !endpoint.IsValid() || endpoint.Port() == 0 || endpoint.Addr().Zone() != "" {
-			return NetworkPolicy{}, fmt.Errorf("invalid localnet endpoint %s", endpoint)
-		}
-	}
 	return policy, nil
 }
 
@@ -137,7 +120,7 @@ func (policy NetworkPolicy) outputRules() [][]expr.Any {
 	for _, kind := range []ipv6.ICMPType{ipv6.ICMPTypeRouterSolicitation, ipv6.ICMPTypeNeighborSolicitation, ipv6.ICMPTypeNeighborAdvertisement} {
 		rules = append(rules, icmpv6Rule(kind, true))
 	}
-	for _, endpoint := range policy.Localnet {
+	for _, endpoint := range policy.Allowed {
 		for _, protocol := range []byte{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
 			expressions := destinationMatches(netip.PrefixFrom(endpoint.Addr(), endpoint.Addr().BitLen()))
 			expressions = append(expressions, metaEquals(expr.MetaKeyL4PROTO, []byte{protocol})...)
@@ -147,12 +130,25 @@ func (policy NetworkPolicy) outputRules() [][]expr.Any {
 	}
 	// Separate prefix rules accept overlaps without userspace interval merging.
 	for _, prefix := range policy.Blocked {
-		rules = append(rules, append(destinationMatches(prefix), &expr.Reject{Type: unix.NFT_REJECT_ICMPX_UNREACH, Code: unix.NFT_REJECT_ICMPX_ADMIN_PROHIBITED}))
+		rules = append(rules, rejectDestination(prefix))
+		if prefix.Addr().Is4() {
+			// The well-known NAT64 prefix embeds IPv4 in its final 32 bits. Apply the
+			// same blocks there so IPv6 translation cannot bypass IPv4 restrictions.
+			address := netip.MustParseAddr("64:ff9b::").As16()
+			ipv4 := prefix.Addr().As4()
+			copy(address[12:], ipv4[:])
+			rules = append(rules, rejectDestination(netip.PrefixFrom(netip.AddrFrom16(address), 96+prefix.Bits())))
+		}
 	}
 	for _, family := range []byte{unix.NFPROTO_IPV4, unix.NFPROTO_IPV6} {
 		rules = append(rules, accept(metaEquals(expr.MetaKeyNFPROTO, []byte{family})...))
 	}
 	return rules
+}
+
+// rejectDestination rejects packets matching the destination prefix.
+func rejectDestination(prefix netip.Prefix) []expr.Any {
+	return append(destinationMatches(prefix), &expr.Reject{Type: unix.NFT_REJECT_ICMPX_UNREACH, Code: unix.NFT_REJECT_ICMPX_ADMIN_PROHIBITED})
 }
 
 // inputRules follows the official nftables dual-stack workstation example:

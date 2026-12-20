@@ -12,8 +12,8 @@ import (
 )
 
 func TestPolicyUsesFixedNonPublicRanges(t *testing.T) {
-	policy := newNetworkPolicy([]netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:11434")})
-	for _, value := range []string{"10.0.0.1", "127.0.0.1", "192.168.1.1", "100.64.0.1", "169.254.169.254", "198.18.0.1", "224.0.0.1", "::", "::1", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1", "64:ff9b::a00:1"} {
+	policy := NetworkPolicy{Blocked: localPrefixes}
+	for _, value := range []string{"10.0.0.1", "127.0.0.1", "192.168.1.1", "100.64.0.1", "169.254.169.254", "198.18.0.1", "224.0.0.1", "::", "::1", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1"} {
 		if !policyBlocks(policy, netip.MustParseAddr(value)) {
 			t.Errorf("policy does not block %s", value)
 		}
@@ -54,16 +54,18 @@ func TestLocalnetHostnameResolution(t *testing.T) {
 
 	var localnet Localnet
 	duplicate := netip.AddrPortFrom(addresses[0], 8000)
-	if err := localnet.Set("localhost:8000,localhost:9000," + duplicate.String()); err != nil {
+	if err := localnet.Set("LocalHost:8000,LOCALHOST:9000," + duplicate.String()); err != nil {
 		t.Fatal(err)
 	}
-	hosts := make(hostEntries)
-	resolved, err := localnet.resolve(ctx, hosts)
+	resolved, hosts, err := localnet.Resolve(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(hosts["localhost"], addresses) || len(hosts) != 1 {
+	if !slices.Equal(hosts["localhost"], addresses) {
 		t.Fatalf("hosts entries = %v, want localhost at %v", hosts, addresses)
+	}
+	if !slices.Equal(hosts[duplicate.Addr().String()], []netip.Addr{duplicate.Addr()}) || len(hosts) != 2 {
+		t.Fatalf("hosts entries = %v, want the literal %s as well", hosts, duplicate.Addr())
 	}
 	var want []netip.AddrPort
 	for _, address := range addresses {
@@ -88,9 +90,9 @@ func TestLocalnetResolutionFailureDiscardsWhitelist(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			resolved, err := localnet.Resolve(ctx)
-			if err == nil || errors.Is(err, context.DeadlineExceeded) || len(resolved) != 0 {
-				t.Fatalf("invalid hostname must fail resolution without a partial whitelist: %v, %v", resolved, err)
+			resolved, hosts, err := localnet.Resolve(ctx)
+			if err == nil || errors.Is(err, context.DeadlineExceeded) || len(resolved) != 0 || len(hosts) != 0 {
+				t.Fatalf("invalid hostname must fail resolution without partial results: %v, %v, %v", resolved, hosts, err)
 			}
 		})
 	}

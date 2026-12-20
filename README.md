@@ -245,7 +245,8 @@ Local access is controlled by the launcher's explicit `--localnet` flag.
 - Loopback connections stay inside the sandbox. Access to non-loopback local
   addresses follows the normal port-specific policy.
 
-The well-known NAT64 prefix follows the equivalent IPv4 destination blocks.
+When installing the firewall, the launcher applies IPv4 destination blocks to
+their equivalents under the well-known NAT64 prefix.
 
 ## Code layout
 

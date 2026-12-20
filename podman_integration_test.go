@@ -95,11 +95,11 @@ func TestPodmanIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			config.Localnet, err = invocation.Localnet.Resolve(t.Context())
+			config.Localnet, config.Hosts, err = invocation.Localnet.Resolve(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
-			config.Hosts = hostEntries{"model.sandbox.test": {bind}}
+			config.Hosts["model.sandbox.test"] = []netip.Addr{bind}
 			if err := writeRunFiles(root, config.Home, ModeHealthCheck, config.Hosts); err != nil {
 				t.Fatal(err)
 			}
@@ -111,7 +111,7 @@ func TestPodmanIntegration(t *testing.T) {
 				plan.RunArguments = slices.Insert(plan.RunArguments, 1, "--env", key+"="+value)
 			}
 			plan.Workload = []string{sandboxLauncherPath, "-test.run=^TestPodmanProbe$", "-test.v"}
-			policy := newNetworkPolicy(config.Localnet)
+			policy := NetworkPolicy{Blocked: localPrefixes, Allowed: config.Localnet}
 			// Overlapping IPv4 and IPv6 ranges must remain valid policy inputs.
 			policy.Blocked = append(slices.Clone(policy.Blocked), netip.PrefixFrom(bind, bind.BitLen()),
 				netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("fd00::/8"))

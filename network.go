@@ -14,7 +14,7 @@ import (
 // Qwen settings cannot add entries.
 type Localnet []tcp.HostPort
 
-// Set parses, normalizes, and deduplicates the endpoints passed to --localnet.
+// Set parses the endpoints passed to --localnet.
 func (localnet *Localnet) Set(value string) error {
 	var res Localnet
 	if value != "" {
@@ -23,10 +23,10 @@ func (localnet *Localnet) Set(value string) error {
 			if err != nil {
 				return fmt.Errorf("parse localnet endpoint %q: %w", entry, err)
 			}
-			res = append(res,hp)
+			res = append(res, hp)
 		}
 	}
-	*localnet = res 
+	*localnet = res
 	return nil
 }
 
@@ -40,33 +40,29 @@ func (localnet Localnet) String() string {
 
 func (Localnet) Type() string { return "host:port,..." }
 
-func dedupFunc[T comparable](s []T, cmp func(a,b T) int) []T {
+func dedupFunc[T comparable](s []T, cmp func(a, b T) int) []T {
 	s = slices.Clone(s)
-	slices.SortFunc(s,cmp)
+	slices.SortFunc(s, cmp)
 	return slices.Compact(s)
 }
 
-// Resolve computes
-// * whitelisted addresses that container may connect to
-// * dns entries that container may lookup
+// Resolve returns the firewall exceptions and the corresponding hosts file entries.
 func (localnet Localnet) Resolve(ctx context.Context) ([]netip.AddrPort, map[string][]netip.Addr, error) {
 	var whitelist []netip.AddrPort
 	dns := map[string][]netip.Addr{}
 	for _, hp := range localnet {
-		addrPorts, err := hp.Resolve(ctx) 
+		addrPorts, err := hp.Resolve(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("Resolve(%s): %w", hp, err)
 		}
-		var addrs []netip.Addr
-		for _,addrPort := range addrPorts {
-			addrs = append(addrs,addrPort.Addr())
+		whitelist = append(whitelist, addrPorts...)
+		for _, addrPort := range addrPorts {
+			dns[hp.Hostname] = append(dns[hp.Hostname], addrPort.Addr())
 		}
-		whitelist = append(whitelist,addrPorts...)
-		dns[hp.Hostname] = append(dns[hp.Hostname],addrs...)
 	}
-	whitelist = dedupFunc(whitelist,netip.AddrPort.Compare)
+	whitelist = dedupFunc(whitelist, netip.AddrPort.Compare)
 	for h, addrs := range dns {
 		dns[h] = dedupFunc(addrs, netip.Addr.Compare)
 	}
-	return whitelist,dns,nil 
+	return whitelist, dns, nil
 }

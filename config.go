@@ -13,10 +13,10 @@ import (
 
 // Config holds host paths and tools used to build sandbox mounts and environment.
 type Config struct {
-	Localnet         []netip.AddrPort // Explicit TCP/UDP exceptions to fixed non-public blocks, resolved at startup.
-	Hosts            hostEntries      // Resolved endpoints for the sandbox hosts file.
-	Project          string           // Repository mounted at the same absolute path; root .git is read-only.
-	WorkingDirectory string           // Host working directory, a subdirectory of Project.
+	Localnet         []netip.AddrPort        // Explicit TCP/UDP exceptions to fixed non-public blocks, resolved at startup.
+	Hosts            map[string][]netip.Addr // Resolved endpoints for the sandbox hosts file.
+	Project          string                  // Repository mounted at the same absolute path; root .git is read-only.
+	WorkingDirectory string                  // Host working directory, a subdirectory of Project.
 	// Home is the resolved host home directory; it is not mounted as a whole.
 	// Derived paths and settings:
 	//   - Home/.local/state/qwen-box -> Home/.qwen [rw]: qwen state shared across qwen-box instances.
@@ -86,8 +86,7 @@ func discoverConfig(ctx context.Context, localnet Localnet) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	c.Hosts = make(hostEntries)
-	c.Localnet, err = localnet.resolve(ctx, c.Hosts)
+	c.Localnet, c.Hosts, err = localnet.Resolve(ctx)
 	if err != nil {
 		return c, err
 	}

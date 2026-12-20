@@ -74,6 +74,7 @@ func TestHostPortValidation(t *testing.T) {
 	}{
 		{"hostname", HostPort{Hostname: "example.com", Port: 26656}, true},
 		{"ipv6", HostPort{Hostname: "::1", Port: 1}, true},
+		{"ipv6 zone", HostPort{Hostname: "fe80::1%eth0", Port: 1}, false},
 		{"maximum values", HostPort{Hostname: strings.Repeat("h", MaxHostnameLen), Port: math.MaxUint16}, true},
 		{"empty hostname", HostPort{Port: 26656}, false},
 		{"long hostname", HostPort{Hostname: strings.Repeat("h", MaxHostnameLen+1), Port: 26656}, false},
@@ -98,9 +99,16 @@ func TestHostPortValidation(t *testing.T) {
 	}
 }
 
+func TestParseHostPortLowercasesHostname(t *testing.T) {
+	parsed, err := ParseHostPort("EXample.COM.:443")
+	require.NoError(t, err)
+	require.Equal(t, HostPort{Hostname: "example.com.", Port: 443}, parsed)
+}
+
 func TestHostPortResolve(t *testing.T) {
 	for _, addr := range []netip.AddrPort{
 		netip.AddrPortFrom(IPv4Loopback(), 26656),
+		netip.MustParseAddrPort("[::ffff:127.0.0.1]:26656"),
 		netip.AddrPortFrom(netip.IPv6Loopback(), 26656),
 	} {
 		t.Run(addr.String(), func(t *testing.T) {
@@ -108,7 +116,7 @@ func TestHostPortResolve(t *testing.T) {
 			resolved, err := hp.Resolve(t.Context())
 			require.NoError(t, err)
 			require.Equal(t, 1, len(resolved))
-			require.Equal(t, addr.Addr(), resolved[0].Addr().Unmap())
+			require.Equal(t, addr.Addr().Unmap(), resolved[0].Addr())
 			require.Equal(t, addr.Port(), resolved[0].Port())
 		})
 	}
