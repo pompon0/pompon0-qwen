@@ -72,7 +72,7 @@ esac
 func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "/another/runtime")
 	config, directory := fakePodman(t)
-	policy := NetworkPolicy{
+	policy := Firewall{
 		Blocked: localPrefixes,
 		Allowed: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:11434"), netip.MustParseAddrPort("[fd12::50]:8000")},
 	}
@@ -88,7 +88,7 @@ func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var received NetworkPolicy
+	var received Firewall
 	if err := json.Unmarshal(data, &received); err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestPodmanSetupFailureDoesNotLaunchWorkload(t *testing.T) {
 		t.Fatal(err)
 	}
 	marker := directory.Join("workload")
-	err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), []string{"/usr/bin/touch", marker.String()}, NetworkPolicy{})
+	err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), []string{"/usr/bin/touch", marker.String()}, Firewall{})
 	if err == nil || !strings.Contains(err.Error(), "network setup") {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -136,7 +136,7 @@ func TestPodmanCancellationRemovesContainer(t *testing.T) {
 					return nil
 				})
 				workload := []string{"/bin/bash", "-c", test.prefix + "echo $$ > '" + pidPath.String() + "'; exec sleep 30"}
-				return runSandboxContainer(ctx, config, directory, directory.Join("qwen"), workload, NetworkPolicy{})
+				return runSandboxContainer(ctx, config, directory, directory.Join("qwen"), workload, Firewall{})
 			})
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("unexpected cancellation: %v", err)
@@ -170,7 +170,7 @@ func TestPodmanWorkloadExitStatus(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			config, directory := fakePodman(t)
-			err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), []string{"/bin/bash", "-c", test.command}, NetworkPolicy{})
+			err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), []string{"/bin/bash", "-c", test.command}, Firewall{})
 			if _, err := os.Stat(directory.Join("removed").String()); err != nil {
 				t.Fatal("container was not removed", err)
 			}

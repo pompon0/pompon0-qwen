@@ -66,7 +66,7 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	default:
 		return fmt.Errorf("unknown sandbox mode %q", invocation.Mode)
 	}
-	policy := NetworkPolicy{Blocked: localPrefixes, Allowed: config.Localnet}
+	policy := Firewall{Blocked: localPrefixes, Allowed: config.Localnet}
 	return runSandboxContainer(ctx, *config, runDir, qwenInstallation.Directory, workload, policy)
 }
 

@@ -108,7 +108,7 @@ func TestPodmanIntegration(t *testing.T) {
 			if err := writeRunFiles(root, config.Home, ModeHealthCheck, config.Hosts); err != nil {
 				t.Fatal(err)
 			}
-			policy := NetworkPolicy{Blocked: localPrefixes, Allowed: config.Localnet}
+			policy := Firewall{Blocked: localPrefixes, Allowed: config.Localnet}
 			// Overlapping IPv4 and IPv6 ranges must remain valid policy inputs.
 			policy.Blocked = append(slices.Clone(policy.Blocked), netip.PrefixFrom(bind, bind.BitLen()),
 				netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("fd00::/8"))

@@ -20,7 +20,7 @@ import (
 const shutdownTimeout = 3 * time.Second
 
 // runSandboxContainer configures the container, applies the firewall, and reaps the workload before cleanup.
-func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstallation utils.AbsPath, workload []string, policy NetworkPolicy) (err error) {
+func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstallation utils.AbsPath, workload []string, policy Firewall) (err error) {
 	name := tools.ContainerName("qwen-box-" + strings.ToLower(rand.Text()))
 	mounts := map[utils.AbsPath]tools.Mount{
 		config.Home:    {Source: config.sandboxHome(), Writable: true},
@@ -127,7 +127,7 @@ func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstall
 }
 
 // installFirewall passes the policy to the trusted setup command in Podman's rootless user namespace.
-func installFirewall(ctx context.Context, podman tools.Podman, containerName tools.ContainerName, launcher utils.AbsPath, policy NetworkPolicy) error {
+func installFirewall(ctx context.Context, podman tools.Podman, containerName tools.ContainerName, launcher utils.AbsPath, policy Firewall) error {
 	var input bytes.Buffer
 	if err := json.NewEncoder(&input).Encode(policy); err != nil {
 		return fmt.Errorf("encode firewall policy: %w", err)

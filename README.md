@@ -220,13 +220,12 @@ their equivalents under the well-known NAT64 prefix.
 
 | File | Responsibility |
 | --- | --- |
-| `main.go` | CLI entry point, launcher flags, command validation, help, signals, and exit status |
+| `main.go` | CLI entry point, launcher flags, localnet resolution, command validation, help, signals, and exit status |
 | `config.go` | Git repository discovery, state paths, environment |
-| `network.go` | Explicit localnet parsing and DNS resolution |
 | `tools/tools.go` | Host executable discovery |
 | `tools/podman.go` | Podman commands, bind mounts, and private runtime storage |
 | `tools/qwen.go`, `tools/qwen_state.go` | Qwen version selection, npm commands, and sandbox configuration |
-| `policy.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
+| `firewall.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs and workload selection |
 | `filegen/` | Sandbox file generation from embedded templates in `filegen/data/` |
 | `supervisor.go` | Podman setup, workload execution, cancellation, and container cleanup |
