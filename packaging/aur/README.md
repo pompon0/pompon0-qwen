@@ -37,8 +37,7 @@ Runtime mounting structure:
 See the main README for the complete mount layout and cleanup behavior.
 
 The launcher selects crun, disables per-container cgroups, and uses a private
-Podman runtime directory and container store for each launch. The VFS image
-store is shared across qwen-box processes.
+Podman runtime directory and container store for each launch.
 
 The launcher resolves endpoint names on the host and writes them to the
 sandbox's `/etc/hosts` before launch. Podman uses rootless pasta for networking,

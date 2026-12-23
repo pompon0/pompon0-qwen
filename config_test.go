@@ -2,20 +2,30 @@ package main
 
 import (
 	"os"
-	"path/filepath"
 	"testing"
+
+	"github.com/pompon0/pompon0-qwen/utils"
 )
 
-func TestFindProjectRoot(t *testing.T) {
-	home := t.TempDir()
-	project := filepath.Join(home, "project")
-	child := filepath.Join(project, "nested")
-	if err := os.MkdirAll(child, 0o700); err != nil {
+func testTempDir(t *testing.T) utils.AbsPath {
+	t.Helper()
+	path, err := utils.NewAbsPath(t.TempDir())
+	if err != nil {
 		t.Fatal(err)
 	}
-	marker := func(dir string) {
+	return path
+}
+
+func TestFindProjectRoot(t *testing.T) {
+	home := testTempDir(t)
+	project := home.Join("project")
+	child := project.Join("nested")
+	if _, err := child.MkdirAll(0o700); err != nil {
+		t.Fatal(err)
+	}
+	marker := func(dir utils.AbsPath) {
 		t.Helper()
-		if err := os.Mkdir(filepath.Join(dir, ".git"), 0o700); err != nil {
+		if err := os.Mkdir(dir.Join(".git").String(), 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -23,7 +33,7 @@ func TestFindProjectRoot(t *testing.T) {
 		t.Fatal("accepted filesystem root")
 	}
 	marker(home)
-	for _, cwd := range []string{home, child} {
+	for _, cwd := range []utils.AbsPath{home, child} {
 		if root, err := findProjectRoot(cwd); err != nil || root != home {
 			t.Fatalf("home Git marker from %q: got %q, %v", cwd, root, err)
 		}
@@ -36,10 +46,10 @@ func TestFindProjectRoot(t *testing.T) {
 	if root, err := findProjectRoot(child); err != nil || root != child {
 		t.Fatalf("nearest marker: %q, %v", root, err)
 	}
-	if err := os.Remove(filepath.Join(child, ".git")); err != nil {
+	if err := os.Remove(child.Join(".git").String()); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink("missing-target", filepath.Join(child, ".git")); err != nil {
+	if err := os.Symlink("missing-target", child.Join(".git").String()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := findProjectRoot(child); err == nil {
@@ -48,13 +58,13 @@ func TestFindProjectRoot(t *testing.T) {
 }
 
 func TestFindProjectRootWithGitFile(t *testing.T) {
-	home := t.TempDir()
-	project := filepath.Join(home, "project")
-	child := filepath.Join(project, "nested")
-	if err := os.MkdirAll(child, 0o700); err != nil {
+	home := testTempDir(t)
+	project := home.Join("project")
+	child := project.Join("nested")
+	if _, err := child.MkdirAll(0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(project, ".git"), []byte("gitdir: /other/repo/.git/worktrees/project\n"), 0o600); err != nil {
+	if err := os.WriteFile(project.Join(".git").String(), []byte("gitdir: /other/repo/.git/worktrees/project\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if root, err := findProjectRoot(child); err != nil || root != project {
@@ -63,12 +73,12 @@ func TestFindProjectRootWithGitFile(t *testing.T) {
 }
 
 func TestRejectGitMarkerSymlinkToDirectory(t *testing.T) {
-	home := t.TempDir()
-	project := filepath.Join(home, "project")
-	if err := os.Mkdir(project, 0o700); err != nil {
+	home := testTempDir(t)
+	project := home.Join("project")
+	if err := os.Mkdir(project.String(), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(home, filepath.Join(project, ".git")); err != nil {
+	if err := os.Symlink(home.String(), project.Join(".git").String()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := findProjectRoot(project); err == nil {
@@ -76,16 +86,17 @@ func TestRejectGitMarkerSymlinkToDirectory(t *testing.T) {
 	}
 }
 
-func TestInsideUsesPathBoundaries(t *testing.T) {
+func TestPathOverlapUsesPathBoundaries(t *testing.T) {
 	for _, test := range []struct {
-		path, parent string
-		want         bool
+		first, second utils.AbsPath
+		want          bool
 	}{
 		{"/work", "/work", true}, {"/work/sub", "/work", true},
-		{"/work-other", "/work", false}, {"/work/../outside", "/work", false},
+		{"/", "/work", true}, {"/work/./sub/", "/work", true},
+		{"/work-other", "/work", false}, {"/work/../outside", "/work", false}, {"", "/", false},
 	} {
-		if got := inside(test.path, test.parent); got != test.want {
-			t.Errorf("inside(%q,%q) = %v", test.path, test.parent, got)
+		if forward, reverse := test.first.Overlap(test.second), test.second.Overlap(test.first); forward != test.want || reverse != test.want {
+			t.Errorf("overlap for %q and %q = (%t, %t), want %t in both directions", test.first, test.second, forward, reverse, test.want)
 		}
 	}
 }

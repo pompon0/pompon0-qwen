@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/netip"
 	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,22 +18,21 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 )
 
-func fakePodman(t *testing.T) (tools.Podman, string) {
+func fakePodman(t *testing.T) (Config, utils.AbsPath) {
 	t.Helper()
-	directory := t.TempDir()
-	executable := filepath.Join(directory, "podman")
+	directory := testTempDir(t)
+	executable := directory.Join("podman-fixture")
 	const script = `#!/bin/bash
 set -eu
 fixture_dir="${0%/*}"
-[[ $XDG_RUNTIME_DIR == "$fixture_dir/podman-state" ]]
+[[ $XDG_RUNTIME_DIR == "$fixture_dir/podman" ]]
 [[ $TMPDIR == "$XDG_RUNTIME_DIR" ]]
 [[ $PODMAN_NO_PAUSE_PROCESS == 1 ]]
 [[ $CONTAINERS_STORAGE_CONF == /dev/null ]]
 [[ $1 == --remote=false && $2 == --runtime=crun && $3 == --cgroup-manager=cgroupfs && $4 == --storage-driver=vfs ]]
 [[ $5 == --root && $6 == "$XDG_RUNTIME_DIR/storage" && $7 == --runroot && $8 == "$XDG_RUNTIME_DIR/runroot" ]]
 [[ $9 == --tmpdir && ${10} == "$XDG_RUNTIME_DIR/libpod/tmp" ]]
-[[ ${11} == --imagestore && ${12} == "$fixture_dir/.cache/qwen-box/.local/share/containers/storage" ]]
-shift 12
+shift 10
 case "$1" in
  info) if [[ -f "$fixture_dir/rootful" ]]; then echo false; else echo true; fi ;;
  run) echo test-container ;;
@@ -51,37 +49,42 @@ case "$1" in
  *) exit 9 ;;
 esac
 `
-	if err := os.WriteFile(executable, []byte(script), 0o700); err != nil {
+	if err := os.WriteFile(executable.String(), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	podman := tools.NewPodman(executable, filepath.Join(directory, "podman-state"), filepath.Join(directory, ".cache/qwen-box"))
-	return podman, directory
-}
-
-func testPlan(podman tools.Podman, workload ...string) SandboxPlan {
-	return SandboxPlan{
-		Podman:       podman,
-		Name:         "test-sandbox",
-		RunArguments: []string{"run", "--name", "test-sandbox"},
-		Workload:     workload,
+	config := Config{
+		Project:          directory.Join("project"),
+		Home:             directory.Join("home"),
+		WorkingDirectory: directory.Join("project"),
+		Tools:            tools.Tools{Podman: executable},
 	}
+	for _, path := range []utils.AbsPath{config.Project.Join(".git"), config.sandboxHome(), directory.Join("qwen")} {
+		if _, err := path.MkdirAll(0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeRunFiles(directory, config.Home, ModeQwen, nil); err != nil {
+		t.Fatal(err)
+	}
+	return config, directory
 }
 
 func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
 	t.Setenv("XDG_RUNTIME_DIR", "/another/runtime")
-	podman, directory := fakePodman(t)
+	config, directory := fakePodman(t)
 	policy := NetworkPolicy{
 		Blocked: localPrefixes,
 		Allowed: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:11434"), netip.MustParseAddrPort("[fd12::50]:8000")},
 	}
-	err := testPlan(podman, "/bin/bash", "-c", "test -f '"+filepath.Join(directory, "rules")+"' || exit 99; exit 23").Run(t.Context(), policy)
+	workload := []string{"/bin/bash", "-c", "test -f '" + directory.Join("rules").String() + "' || exit 99; exit 23"}
+	err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), workload, policy)
 	if code, ok := errors.AsType[codeError](err); !ok || code.exitCode() != 23 {
 		t.Fatalf("expected workload status 23, got %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(directory, "removed")); err != nil {
+	if _, err := os.Stat(directory.Join("removed").String()); err != nil {
 		t.Fatal("container was not removed", err)
 	}
-	data, err := os.ReadFile(filepath.Join(directory, "rules"))
+	data, err := os.ReadFile(directory.Join("rules").String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,19 +98,19 @@ func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
 }
 
 func TestPodmanSetupFailureDoesNotLaunchWorkload(t *testing.T) {
-	podman, directory := fakePodman(t)
-	if err := os.WriteFile(filepath.Join(directory, "fail-network"), []byte("fail"), 0o600); err != nil {
+	config, directory := fakePodman(t)
+	if err := os.WriteFile(directory.Join("fail-network").String(), []byte("fail"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	marker := filepath.Join(directory, "workload")
-	err := testPlan(podman, "/usr/bin/touch", marker).Run(t.Context(), NetworkPolicy{})
+	marker := directory.Join("workload")
+	err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), []string{"/usr/bin/touch", marker.String()}, NetworkPolicy{})
 	if err == nil || !strings.Contains(err.Error(), "network setup") {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+	if _, err := os.Stat(marker.String()); !os.IsNotExist(err) {
 		t.Fatal("workload ran before firewall setup")
 	}
-	if _, err := os.Stat(filepath.Join(directory, "removed")); err != nil {
+	if _, err := os.Stat(directory.Join("removed").String()); err != nil {
 		t.Fatal("failed container was not removed", err)
 	}
 }
@@ -120,27 +123,28 @@ func TestPodmanCancellationRemovesContainer(t *testing.T) {
 		{name: "requires SIGKILL", prefix: "trap '' TERM; "},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			podman, directory := fakePodman(t)
-			pidPath := filepath.Join(directory, "workload.pid")
+			config, directory := fakePodman(t)
+			pidPath := directory.Join("workload.pid")
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
 				s.SpawnBg(func() error {
-					if err := utils.WaitFor(ctx, 10*time.Millisecond, func() bool { _, err := os.Stat(pidPath); return err == nil }); err != nil {
+					if err := utils.WaitFor(ctx, 10*time.Millisecond, func() bool { _, err := os.Stat(pidPath.String()); return err == nil }); err != nil {
 						return err
 					}
 					cancel()
 					return nil
 				})
-				return testPlan(podman, "/bin/bash", "-c", test.prefix+"echo $$ > '"+pidPath+"'; exec sleep 30").Run(ctx, NetworkPolicy{})
+				workload := []string{"/bin/bash", "-c", test.prefix + "echo $$ > '" + pidPath.String() + "'; exec sleep 30"}
+				return runSandboxContainer(ctx, config, directory, directory.Join("qwen"), workload, NetworkPolicy{})
 			})
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("unexpected cancellation: %v", err)
 			}
-			if _, err := os.Stat(filepath.Join(directory, "removed")); err != nil {
+			if _, err := os.Stat(directory.Join("removed").String()); err != nil {
 				t.Fatal("canceled container was not removed", err)
 			}
-			data, err := os.ReadFile(pidPath)
+			data, err := os.ReadFile(pidPath.String())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -165,9 +169,9 @@ func TestPodmanWorkloadExitStatus(t *testing.T) {
 		{name: "signal", command: "kill -TERM $$", want: 143},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			podman, directory := fakePodman(t)
-			err := testPlan(podman, "/bin/bash", "-c", test.command).Run(t.Context(), NetworkPolicy{})
-			if _, err := os.Stat(filepath.Join(directory, "removed")); err != nil {
+			config, directory := fakePodman(t)
+			err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), []string{"/bin/bash", "-c", test.command}, NetworkPolicy{})
+			if _, err := os.Stat(directory.Join("removed").String()); err != nil {
 				t.Fatal("container was not removed", err)
 			}
 			if test.want == 0 {

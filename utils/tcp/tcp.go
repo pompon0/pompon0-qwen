@@ -142,8 +142,13 @@ func Dial(ctx context.Context, addr netip.AddrPort) (Conn, error) {
 // MaxHostnameLen is the longest hostname, in bytes, that a HostPort may carry.
 const MaxHostnameLen = 253
 
+// Host is a DNS name or an IP literal without enclosing brackets.
+type Host string
+
+func (h Host) String() string { return string(h) }
+
 type HostPort struct {
-	Hostname string
+	Hostname Host
 	Port     uint16
 }
 
@@ -155,7 +160,7 @@ func (hp HostPort) Verify() error {
 	if len(hp.Hostname) > MaxHostnameLen {
 		return fmt.Errorf("hostname: %d bytes exceeds %d", len(hp.Hostname), MaxHostnameLen)
 	}
-	if address, err := netip.ParseAddr(hp.Hostname); err == nil && address.Zone() != "" {
+	if address, err := netip.ParseAddr(hp.Hostname.String()); err == nil && address.Zone() != "" {
 		return fmt.Errorf("hostname: IPv6 zones are unsupported")
 	}
 	if hp.Port == 0 {
@@ -165,7 +170,7 @@ func (hp HostPort) Verify() error {
 }
 
 func (hp HostPort) String() string {
-	return net.JoinHostPort(hp.Hostname, strconv.FormatInt(int64(hp.Port), 10))
+	return net.JoinHostPort(hp.Hostname.String(), strconv.FormatInt(int64(hp.Port), 10))
 }
 
 // MarshalText implements the encoding.TextMarshaler interface.
@@ -193,7 +198,7 @@ func ParseHostPort(hp string) (HostPort, error) {
 	if err != nil {
 		return HostPort{}, err
 	}
-	addr := HostPort{Hostname: strings.ToLower(h), Port: uint16(port)}
+	addr := HostPort{Hostname: Host(strings.ToLower(h)), Port: uint16(port)}
 	if err := addr.Verify(); err != nil {
 		return HostPort{}, err
 	}
@@ -205,7 +210,7 @@ func (hp HostPort) Resolve(ctx context.Context) ([]netip.AddrPort, error) {
 	if err := hp.Verify(); err != nil {
 		return nil, err
 	}
-	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", hp.Hostname)
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", hp.Hostname.String())
 	if err != nil {
 		return nil, err
 	}

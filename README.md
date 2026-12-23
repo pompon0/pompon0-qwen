@@ -24,8 +24,7 @@ The launcher runs rootless Podman with crun and `--cgroups=disabled`.
 Each launch gets a private Podman runtime directory and container store under
 the launcher's temporary directory. Podman uses those paths for startup,
 execution, and cleanup, independently of the caller's `XDG_RUNTIME_DIR`.
-The launcher shares a VFS image store across qwen-box processes. The outer Qwen
-container starts from a generated root filesystem and needs no image.
+The outer Qwen container starts from a generated root filesystem and needs no image.
 
 Rootless pasta needs access to `/dev/net/tun`. Podman also passes that device
 into the sandbox. Access to the device is subject to the kernel's namespace
@@ -225,11 +224,11 @@ their equivalents under the well-known NAT64 prefix.
 | `config.go` | Git repository discovery, state paths, environment |
 | `network.go` | Explicit localnet parsing and DNS resolution |
 | `tools/tools.go` | Host executable discovery |
-| `tools/podman.go` | Podman commands, bind mounts, runtime and image storage |
+| `tools/podman.go` | Podman commands, bind mounts, and private runtime storage |
 | `tools/qwen.go`, `tools/qwen_state.go` | Qwen version selection, npm commands, and sandbox configuration |
 | `policy.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
-| `sandbox.go` | Minimal rootfs, explicit host mounts, and Podman command arguments |
-| `templates/` | Embedded templates for sandbox files |
+| `sandbox.go` | Minimal rootfs and workload selection |
+| `filegen/` | Sandbox file generation from embedded templates in `filegen/data/` |
 | `supervisor.go` | Podman setup, workload execution, cancellation, and container cleanup |
 | `check.go` | Native Go sandbox health-check, including Qwen installation and execution |
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |
@@ -287,6 +286,100 @@ Allowed internet services can relay traffic elsewhere. Podman applies its
 standard seccomp profile; the launcher sets no resource quotas. Remote MCP
 services have their own scope.
 
+## Podman options and environment
+
+The launcher passes these global options to every Podman command in a run.
+This keeps startup, firewall setup, workload execution, and cleanup in the
+same local Podman instance. [Podman global options](https://docs.podman.io/en/latest/markdown/podman.1.html)
+
+| Option | Why qwen-box sets it |
+| --- | --- |
+| `--remote=false` | Forces the local engine so PID inspection and namespace setup refer to this machine. |
+| `--runtime=crun` | Selects the runtime used for rootless execution with container cgroups disabled. |
+| `--cgroup-manager=cgroupfs` | Keeps Podman’s cgroup manager independent of a systemd user session. |
+| `--storage-driver=vfs` | Uses a predictable storage driver without requiring overlay mounts for launcher bookkeeping. |
+| `--root <run-dir>/podman/storage` | Keeps Podman’s database and OCI container configuration in the per-run directory, even when the container uses an external rootfs. |
+| `--runroot <run-dir>/podman/runroot` | Keeps temporary storage state such as mount bookkeeping and PID files in that same run directory. |
+| `--tmpdir <run-dir>/podman/libpod/tmp` | Gives Libpod a private directory for its runtime files. |
+
+These environment overrides apply to the launcher’s Podman processes.
+
+| Variable | Why qwen-box sets it |
+| --- | --- |
+| `XDG_RUNTIME_DIR=<run-dir>/podman` | Keeps rootless runtime files that Podman derives from this variable in the per-run directory. |
+| `TMPDIR=<run-dir>/podman` | Keeps Podman’s general temporary files with the rest of the run state. |
+| `PODMAN_NO_PAUSE_PROCESS=1` | Avoids keeping a rootless pause process alive after the launcher removes the run directory. |
+| `CONTAINERS_STORAGE_CONF=/dev/null` | Prevents the host storage configuration from adding other stores to the explicitly configured launcher storage. |
+
+### Container creation
+
+`podman run` starts the idle container that will receive the firewall and then run
+Qwen. [Podman run options](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
+
+| Option | Why qwen-box sets it |
+| --- | --- |
+| `--detach` | Returns control to the supervisor while the idle process keeps the container alive for firewall setup. |
+| `--rm` | Lets Podman remove the container when its main process exits. |
+| `--name <generated-name>` | Gives inspection, workload execution, and cleanup the same unique container identifier. |
+| `--rootfs` | Uses the generated root filesystem directly, with no container image. |
+| `--read-only` | Protects the root filesystem while explicit writable mounts supply the home, workspace, and temporary directories. |
+| `--cgroups=disabled` | Starts the container without creating a per-container cgroup, so startup needs no delegated cgroup subtree. |
+| `--cap-drop=all` | Starts the workload with an empty capability set, including no network administration capability. |
+| `--security-opt=no-new-privileges` | Prevents executables from gaining privileges through set-user-ID bits or file capabilities. |
+| `--security-opt=label=disable` | Disables SELinux label separation for this container so it can use the existing host bind mounts without relabeling them. |
+| `--userns=keep-id` | Preserves the caller’s UID and GID for workspace access and single-ID mappings in child user namespaces. |
+| `--pid=private`, `--ipc=private`, `--uts=private` | Isolate the container’s process IDs, IPC, and hostname from the host. |
+| `--sysctl=net.ipv4.ping_group_range=<gid> <gid>` | Gives the mapped group access to ping sockets without adding a capability to the workload. |
+| `--network=pasta:…` | Connects the private network namespace through rootless pasta. The options below fix the guest addressing and mappings. |
+| `--device=/dev/net/tun:/dev/net/tun:rw` | Gives nested rootless networking access to the TUN device subject to namespace capability checks. |
+| `--no-hosts` | Preserves the launcher’s generated `/etc/hosts` and suppresses Podman’s automatic host entries. |
+| `--no-hostname` | Preserves the launcher’s generated `/etc/hostname`. |
+| `--dns=none` | Preserves the launcher’s generated `/etc/resolv.conf`. |
+| `--http-proxy=false` | Prevents Podman from implicitly forwarding the host’s proxy environment. |
+| `--log-driver=none` | Disables a separate Podman container log. The supervisor attaches Qwen’s output to the caller. |
+| `--init` | Runs an init process to forward signals and reap orphaned child processes. |
+| `--tmpfs=/tmp:rw,nosuid,nodev`, `--tmpfs=/run:rw,nosuid,nodev` | Supplies writable per-container scratch space and disables set-ID and device use on those mounts. |
+| `--workdir <workspace-directory>` | Starts the workload in the same project subdirectory from which the launcher was invoked. |
+| `--mount type=bind,src=…,dst=…` | Exposes each selected file or directory at its intended path. The launcher adds `ro=true` to inputs the workload must leave read-only. |
+| `--env NAME=value` | Supplies only the launcher-selected values listed below. |
+| `--` | Ends option parsing before the rootfs path and the idle `sleep infinity` command. |
+
+Podman passes the following options through to pasta. [Podman networking options](https://docs.podman.io/en/latest/markdown/podman-run.1.html#network-mode-net) · [pasta manual](https://man.archlinux.org/man/passt.1.en)
+
+| Option | Why qwen-box sets it |
+| --- | --- |
+| `-a 10.0.2.100 -n 24 -g 10.0.2.2`, `-a fd00:2::100 -g fd00:2::2` | Assign fixed guest addresses and gateways so copying a host address into the guest cannot shadow an explicitly allowed host endpoint. |
+| `--no-map-gw` | Keeps the guest gateway address from acting as an alias for host loopback services. |
+| `--dns-forward 10.0.2.100`, `--map-guest-addr fd00:2::100` | Replace Podman’s automatic DNS-forwarding and host-alias addresses with addresses that route locally inside the guest. The launcher supplies its own resolver and hosts files. |
+| `--dns none`, `--search none` | Suppress resolver and search-domain advertisements from pasta. |
+| `-t none -u none -T none -U none` | Disable automatic TCP and UDP port forwarding in both directions. |
+
+### Workload environment
+
+| Variable | Why qwen-box sets it |
+| --- | --- |
+| `HOME` | Points programs at the sandbox’s persistent home, mounted at the caller’s home path. |
+| `USER=qwen`, `LOGNAME=qwen` | Identify the workload user consistently with the generated passwd entry. |
+| `PATH=/usr/bin` | Gives the workload a predictable executable search path through the read-only system mount. |
+| `LANG=C.UTF-8` | Gives programs a predictable UTF-8 locale. |
+| `TERM` | Preserves the caller’s terminal type and defaults to `xterm-256color` when unset. |
+| `TMPDIR=/tmp` | Directs workload temporary files to the container’s writable tmpfs. |
+| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | Forward explicitly configured endpoint, credential, and model values when present in the caller’s environment. |
+
+### Supervisor commands
+
+| Command option | Why qwen-box sets it |
+| --- | --- |
+| `info --format '{{.Host.Security.Rootless}}'` | Asks for the rootless status alone so the launcher can check it before starting the container. |
+| `inspect --format '{{.State.Pid}}'` | Reads the running container’s PID so the firewall helper can open its network namespace. |
+| `exec --interactive` | Makes the caller’s stdin available to the workload, including when input is piped. |
+| `exec --tty` | Allocates a terminal only when the caller’s stdin and stdout are both terminals. |
+| `rm --force` | Stops and removes a container that is still running at cleanup. |
+| `rm --ignore` | Lets cleanup succeed if the container was already removed or startup failed before creating it. |
+| `rm --time 3` | Gives the container up to three seconds to stop before Podman forcibly terminates it. |
+
+[Podman exec options](https://docs.podman.io/en/latest/markdown/podman-exec.1.html) · [Podman rm options](https://docs.podman.io/en/latest/markdown/podman-rm.1.html)
+
 ## Validation
 
 ```sh
@@ -310,12 +403,4 @@ non-loopback address on the host.
 
 ```sh
 POMPON_PODMAN_INTEGRATION=1 go test -run '^TestPodmanIntegration$' -v .
-```
-
-The image-store integration test starts local fixture images with networking
-disabled. It checks that two launcher runs share images and that the host store
-and launcher store stay isolated from each other.
-
-```sh
-POMPON_PODMAN_INTEGRATION=1 go test -run '^TestPodmanImageStores$' -v ./tools
 ```

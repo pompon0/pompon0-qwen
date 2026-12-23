@@ -10,17 +10,17 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/pompon0/pompon0-qwen/tools"
+	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
 
-const sandboxLauncherPath = "/opt/qwen-box"
+const sandboxLauncherPath utils.AbsPath = "/opt/qwen-box"
 
 type capabilityKind string
 type capabilityMask uint64
@@ -28,9 +28,9 @@ type capabilityMask uint64
 var checkedCapabilities = [...]capabilityKind{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"}
 
 // runHealthCheck checks sandbox isolation, tool startup, and network access from inside the container.
-func runHealthCheck(ctx context.Context, canaryFilePath string, output io.Writer) error {
+func runHealthCheck(ctx context.Context, canaryFilePath, qwenEntryPoint utils.AbsPath, output io.Writer) error {
 	logger := loggerFromContext(ctx)
-	if _, err := os.Stat(canaryFilePath); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(canaryFilePath.String()); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			return errors.New("FAIL: host canary visible")
 		}
@@ -57,11 +57,15 @@ func runHealthCheck(ctx context.Context, canaryFilePath string, output io.Writer
 	}
 	logger.InfoContext(ctx, "child user and network namespaces work")
 
-	cwd, err := os.Getwd()
+	cwd, err := utils.Getwd()
 	if err != nil {
-		return fmt.Errorf("Getwd(): %w", err)
+		return err
 	}
-	for _, path := range []string{cwd, os.Getenv("HOME"), filepath.Join(os.Getenv("HOME"), ".qwen")} {
+	home, err := utils.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	for _, path := range []utils.AbsPath{cwd, home, home.Join(".qwen")} {
 		if err := probeWritableDirectory(path); err != nil {
 			return err
 		}
@@ -78,8 +82,8 @@ func runHealthCheck(ctx context.Context, canaryFilePath string, output io.Writer
 		name    string
 		command []string
 	}{
-		{name: "Node.js", command: []string{executables.Node, "--version"}},
-		{name: "Qwen", command: executables.QwenCommand([]string{"--version"})},
+		{name: "Node.js", command: []string{executables.Node.String(), "--version"}},
+		{name: "Qwen", command: []string{executables.Node.String(), qwenEntryPoint.String(), "--version"}},
 	} {
 		cmd := exec.CommandContext(ctx, check.command[0], check.command[1:]...)
 		cmd.Stdout, cmd.Stderr = output, output
@@ -151,8 +155,8 @@ func probeNSCreation(ctx context.Context) error {
 }
 
 // probeWritableDirectory probes write access with a temporary file.
-func probeWritableDirectory(path string) error {
-	file, err := os.CreateTemp(path, ".qwen-box-probe-*")
+func probeWritableDirectory(path utils.AbsPath) error {
+	file, err := os.CreateTemp(path.String(), ".qwen-box-probe-*")
 	if err != nil {
 		return fmt.Errorf("check writable directory %s: %w", path, err)
 	}

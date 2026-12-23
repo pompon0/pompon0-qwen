@@ -2,17 +2,16 @@ package tools
 
 import (
 	"os"
-	"path/filepath"
 	"testing"
 )
 
 func TestPrepareQwenStateCreatesPrivateDirectory(t *testing.T) {
-	sandbox := t.TempDir()
+	sandbox := testTempDir(t)
 	if err := PrepareQwenState(sandbox); err != nil {
 		t.Fatal(err)
 	}
-	directory := filepath.Join(sandbox, ".qwen")
-	if info, err := os.Stat(directory); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+	directory := sandbox.Join(".qwen")
+	if info, err := os.Stat(directory.String()); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
 		t.Fatalf("Qwen state directory: %v, %v", info, err)
 	}
 	if err := PrepareQwenState(sandbox); err != nil {
@@ -21,8 +20,8 @@ func TestPrepareQwenStateCreatesPrivateDirectory(t *testing.T) {
 }
 
 func TestQwenConfigPathsRejectsSymlinkDirectory(t *testing.T) {
-	home := t.TempDir()
-	if err := os.Symlink(t.TempDir(), filepath.Join(home, ".qwen")); err != nil {
+	home := testTempDir(t)
+	if err := os.Symlink(t.TempDir(), home.Join(".qwen").String()); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := QwenConfigPaths(home); err == nil {

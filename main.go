@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"syscall"
 
@@ -55,7 +56,12 @@ func main() {
 			return runSandbox(ctx, args)
 		case ModeHealthCheckProbe:
 			ctx := withLogger(ctx, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})))
-			return runHealthCheck(ctx, args.Arguments[0], os.Stdout)
+			// The host canary should be absent inside the container.
+			canary := args.Arguments[0]
+			if !filepath.IsAbs(canary) {
+				return fmt.Errorf("host canary path %q must be absolute", canary)
+			}
+			return runHealthCheck(ctx, utils.AbsPath(canary), tools.QwenInstallPath.Join(args.Arguments[1]), os.Stdout)
 		case ModeNetworkSetup:
 			policy, err := readNetworkPolicy(os.Stdin)
 			if err != nil {
@@ -95,7 +101,7 @@ const (
 
 type Args struct {
 	Mode      Mode
-	Version   tools.QwenVersion
+	Version   tools.NPMVersion
 	Localnet  Localnet
 	Arguments []string
 }
@@ -159,8 +165,11 @@ func parseArgs(arguments []string) (Args, error) {
 			return Args{}, err
 		}
 	case ModeHealthCheckProbe:
-		if len(positionals) != 1 {
-			return Args{}, fmt.Errorf("%s requires HOST_CANARY", result.Mode)
+		if len(positionals) != 2 {
+			return Args{}, fmt.Errorf("%s requires HOST_CANARY and QWEN_ENTRY_POINT", result.Mode)
+		}
+		if !filepath.IsLocal(positionals[1]) {
+			return Args{}, fmt.Errorf("Qwen entry point %q must be relative to the installation directory", positionals[1])
 		}
 	case ModeHelp:
 		if len(positionals) > 1 {
@@ -225,7 +234,7 @@ Verify Node.js and installation/execution of the selected Qwen version.
 Use -h or --help after health-check to show this help.
 `
 		case ModeHealthCheckProbe:
-			text = "Usage: qwen-box internal-health-check-probe HOST_CANARY\n"
+			text = "Usage: qwen-box internal-health-check-probe HOST_CANARY QWEN_ENTRY_POINT\n"
 		}
 	}
 	if _, err := fmt.Fprint(output, text); err != nil {

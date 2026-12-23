@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pompon0/pompon0-qwen/utils/tcp"
 )
 
 func TestPolicyUsesFixedNonPublicRanges(t *testing.T) {
@@ -64,7 +66,7 @@ func TestLocalnetHostnameResolution(t *testing.T) {
 	if !slices.Equal(hosts["localhost"], addresses) {
 		t.Fatalf("hosts entries = %v, want localhost at %v", hosts, addresses)
 	}
-	if !slices.Equal(hosts[duplicate.Addr().String()], []netip.Addr{duplicate.Addr()}) || len(hosts) != 2 {
+	if !slices.Equal(hosts[tcp.Host(duplicate.Addr().String())], []netip.Addr{duplicate.Addr()}) || len(hosts) != 2 {
 		t.Fatalf("hosts entries = %v, want the literal %s as well", hosts, duplicate.Addr())
 	}
 	var want []netip.AddrPort
@@ -78,14 +80,16 @@ func TestLocalnetHostnameResolution(t *testing.T) {
 
 func TestLocalnetResolutionFailureDiscardsWhitelist(t *testing.T) {
 	for _, test := range []struct {
-		name, hostname string
+		name     string
+		hostname tcp.Host
 	}{
-		{name: "overlong DNS label", hostname: strings.Repeat("z", 64) + ".invalid."},
+		{name: "overlong DNS label", hostname: tcp.Host(strings.Repeat("z", 64) + ".invalid.")},
 		{name: "newline in hostname", hostname: "z\ninvalid.test"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var localnet Localnet
-			if err := localnet.Set("localhost:8000," + test.hostname + ":9000"); err != nil {
+			endpoint := tcp.HostPort{Hostname: test.hostname, Port: 9000}
+			if err := localnet.Set("localhost:8000," + endpoint.String()); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)

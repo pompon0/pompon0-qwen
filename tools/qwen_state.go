@@ -4,7 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
+
+	"github.com/pompon0/pompon0-qwen/utils"
 )
 
 // These host-owned inputs are mounted read-only over writable launcher-owned
@@ -14,9 +15,9 @@ var qwenSharedConfiguration = [...]string{
 }
 
 // QwenConfigPaths returns existing host configuration files and directories for read-only mounts.
-func QwenConfigPaths(home string) ([]string, error) {
-	directory := filepath.Join(home, ".qwen")
-	info, err := os.Lstat(directory)
+func QwenConfigPaths(home utils.AbsPath) ([]utils.AbsPath, error) {
+	directory := home.Join(".qwen")
+	info, err := directory.Lstat()
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
@@ -27,10 +28,10 @@ func QwenConfigPaths(home string) ([]string, error) {
 		return nil, fmt.Errorf("host .qwen must be a directory")
 	}
 
-	var paths []string
+	var paths []utils.AbsPath
 	for _, name := range qwenSharedConfiguration {
-		path := filepath.Join(directory, name)
-		if info, err := os.Lstat(path); err == nil {
+		path := directory.Join(name)
+		if info, err := path.Lstat(); err == nil {
 			if !info.Mode().IsRegular() && !info.IsDir() {
 				return nil, fmt.Errorf("Qwen configuration %s must be a regular file or directory", path)
 			}
@@ -43,8 +44,8 @@ func QwenConfigPaths(home string) ([]string, error) {
 }
 
 // PrepareQwenState creates Qwen's writable state directory in the sandbox home.
-func PrepareQwenState(sandboxHome string) error {
-	sandbox, err := os.OpenRoot(sandboxHome)
+func PrepareQwenState(sandboxHome utils.AbsPath) error {
+	sandbox, err := sandboxHome.OpenRoot()
 	if err != nil {
 		return fmt.Errorf("OpenRoot(sandbox home): %w", err)
 	}

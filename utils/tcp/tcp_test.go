@@ -75,10 +75,10 @@ func TestHostPortValidation(t *testing.T) {
 		{"hostname", HostPort{Hostname: "example.com", Port: 26656}, true},
 		{"ipv6", HostPort{Hostname: "::1", Port: 1}, true},
 		{"ipv6 zone", HostPort{Hostname: "fe80::1%eth0", Port: 1}, false},
-		{"maximum values", HostPort{Hostname: strings.Repeat("h", MaxHostnameLen), Port: math.MaxUint16}, true},
+		{"maximum values", HostPort{Hostname: Host(strings.Repeat("h", MaxHostnameLen)), Port: math.MaxUint16}, true},
 		{"empty hostname", HostPort{Port: 26656}, false},
-		{"long hostname", HostPort{Hostname: strings.Repeat("h", MaxHostnameLen+1), Port: 26656}, false},
-		{"hostname byte limit", HostPort{Hostname: strings.Repeat("é", MaxHostnameLen/2+1), Port: 26656}, false},
+		{"long hostname", HostPort{Hostname: Host(strings.Repeat("h", MaxHostnameLen+1)), Port: 26656}, false},
+		{"hostname byte limit", HostPort{Hostname: Host(strings.Repeat("é", MaxHostnameLen/2+1)), Port: 26656}, false},
 		{"zero port", HostPort{Hostname: "example.com"}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -112,7 +112,7 @@ func TestHostPortResolve(t *testing.T) {
 		netip.AddrPortFrom(netip.IPv6Loopback(), 26656),
 	} {
 		t.Run(addr.String(), func(t *testing.T) {
-			hp := HostPort{Hostname: addr.Addr().String(), Port: addr.Port()}
+			hp := HostPort{Hostname: Host(addr.Addr().String()), Port: addr.Port()}
 			resolved, err := hp.Resolve(t.Context())
 			require.NoError(t, err)
 			require.Equal(t, 1, len(resolved))

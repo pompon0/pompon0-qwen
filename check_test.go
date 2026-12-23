@@ -65,11 +65,11 @@ func TestVerifyCapabilitiesWithRealProc(t *testing.T) {
 }
 
 func TestProbeWritableDirectoryCleansUp(t *testing.T) {
-	dir := t.TempDir()
+	dir := testTempDir(t)
 	if err := probeWritableDirectory(dir); err != nil {
 		t.Fatal(err)
 	}
-	files, err := os.ReadDir(dir)
+	files, err := os.ReadDir(dir.String())
 	if err != nil || len(files) != 0 {
 		t.Fatalf("temporary file left behind: %v, %v", files, err)
 	}

@@ -47,9 +47,9 @@ func dedupFunc[T comparable](s []T, cmp func(a, b T) int) []T {
 }
 
 // Resolve returns the firewall exceptions and the corresponding hosts file entries.
-func (localnet Localnet) Resolve(ctx context.Context) ([]netip.AddrPort, map[string][]netip.Addr, error) {
+func (localnet Localnet) Resolve(ctx context.Context) ([]netip.AddrPort, map[tcp.Host][]netip.Addr, error) {
 	var whitelist []netip.AddrPort
-	dns := map[string][]netip.Addr{}
+	dns := map[tcp.Host][]netip.Addr{}
 	for _, hp := range localnet {
 		addrPorts, err := hp.Resolve(ctx)
 		if err != nil {

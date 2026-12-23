@@ -140,7 +140,7 @@ func TestLauncherHelp(t *testing.T) {
 func TestQwenVersionSelection(t *testing.T) {
 	for _, test := range []struct {
 		arguments []string
-		version   tools.QwenVersion
+		version   tools.NPMVersion
 		mode      Mode
 		forwarded []string
 	}{
@@ -181,9 +181,15 @@ func TestHealthCheckProbeParsesFlags(t *testing.T) {
 	if err != nil || args.Mode != ModeHelp || !slices.Equal(args.Arguments, []string{string(ModeHealthCheckProbe)}) {
 		t.Fatalf("probe help failed: %+v, %v", args, err)
 	}
-	args, err = parseArgs([]string{string(ModeHealthCheckProbe), "--qwen-version", "0.26.1", "/host/canary"})
-	if err != nil || args.Mode != ModeHealthCheckProbe || args.Version != "0.26.1" || !slices.Equal(args.Arguments, []string{"/host/canary"}) {
+	const entryPoint = "node_modules/.bin/qwen"
+	args, err = parseArgs([]string{string(ModeHealthCheckProbe), "--qwen-version", "0.26.1", "/host/canary", entryPoint})
+	if err != nil || args.Mode != ModeHealthCheckProbe || args.Version != "0.26.1" || !slices.Equal(args.Arguments, []string{"/host/canary", entryPoint}) {
 		t.Fatalf("probe dispatch: %+v, %v", args, err)
+	}
+	for _, path := range []string{"/absolute/qwen", "../outside/qwen"} {
+		if _, err := parseArgs([]string{string(ModeHealthCheckProbe), "/host/canary", path}); err == nil {
+			t.Errorf("accepted entry point outside the installation directory: %q", path)
+		}
 	}
 }
 

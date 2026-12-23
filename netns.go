@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 
+	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
 
@@ -24,14 +25,15 @@ func parseContainerPID(s string) (containerPID, error) {
 // installNetworkPolicy runs only in the short-lived setup process. It leaves
 // the calling thread locked after setns so Go cannot reuse it for other work.
 func installNetworkPolicy(pid containerPID, policy NetworkPolicy) error {
-	target, err := os.Open(fmt.Sprintf("/proc/%d/ns/net", pid))
+	const proc utils.AbsPath = "/proc"
+	target, err := os.Open(proc.Join(fmt.Sprintf("%d/ns/net", pid)).String())
 	if err != nil {
 		return fmt.Errorf("open container network namespace: %w", err)
 	}
 	defer target.Close()
 
 	runtime.LockOSThread()
-	currentInfo, err := os.Stat("/proc/thread-self/ns/net")
+	currentInfo, err := os.Stat(proc.Join("thread-self/ns/net").String())
 	if err != nil {
 		runtime.UnlockOSThread()
 		return fmt.Errorf("stat current network namespace: %w", err)
