@@ -1,20 +1,13 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/netip"
-	"os"
-	"runtime"
-	"strconv"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
-	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
@@ -60,21 +53,8 @@ var localPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("ff00::/8"),
 }
 
-type containerPID int
-
-// parseContainerPID accepts a positive decimal PID that fits in a signed 32-bit integer.
-func parseContainerPID(s string) (containerPID, error) {
-	pid, err := strconv.ParseUint(s, 10, 31)
-	if err != nil || pid == 0 {
-		return 0, fmt.Errorf("invalid container PID %q", s)
-	}
-	return containerPID(pid), nil
-}
-
-// InstallFirewall validates and applies the egress policy before the workload starts.
-// It runs only in the short-lived setup process and leaves the calling thread
-// locked after setns so Go cannot reuse it for other work.
-func (pid containerPID) InstallFirewall(policy Firewall) error {
+// install validates and applies the firewall in the calling thread's network namespace.
+func (policy Firewall) install() error {
 	for _, prefix := range policy.Blocked {
 		if !prefix.IsValid() || prefix.Addr().Zone() != "" {
 			return fmt.Errorf("invalid blocked prefix %s", prefix)
@@ -86,32 +66,6 @@ func (pid containerPID) InstallFirewall(policy Firewall) error {
 		}
 	}
 
-	const proc utils.AbsPath = "/proc"
-	target, err := os.Open(proc.Join(fmt.Sprintf("%d/ns/net", pid)).String())
-	if err != nil {
-		return fmt.Errorf("open container network namespace: %w", err)
-	}
-	defer target.Close()
-
-	runtime.LockOSThread()
-	currentInfo, err := os.Stat(proc.Join("thread-self/ns/net").String())
-	if err != nil {
-		runtime.UnlockOSThread()
-		return fmt.Errorf("stat current network namespace: %w", err)
-	}
-	targetInfo, err := target.Stat()
-	if err != nil {
-		runtime.UnlockOSThread()
-		return fmt.Errorf("stat container network namespace: %w", err)
-	}
-	if os.SameFile(currentInfo, targetInfo) {
-		runtime.UnlockOSThread()
-		return errors.New("container shares the current network namespace")
-	}
-	if err := unix.Setns(int(target.Fd()), unix.CLONE_NEWNET); err != nil {
-		runtime.UnlockOSThread()
-		return fmt.Errorf("join container network namespace: %w", err)
-	}
 	connection, err := nftables.New()
 	if err != nil {
 		return fmt.Errorf("nftables.New(): %w", err)
@@ -141,17 +95,6 @@ func (pid containerPID) InstallFirewall(policy Firewall) error {
 		return fmt.Errorf("nftables.Flush(): %w", err)
 	}
 	return nil
-}
-
-// readFirewall reads the supervisor's policy.
-func readFirewall(input io.Reader) (Firewall, error) {
-	var policy Firewall
-	decoder := json.NewDecoder(input)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&policy); err != nil {
-		return Firewall{}, fmt.Errorf("decode firewall policy: %w", err)
-	}
-	return policy, nil
 }
 
 // outputRules allows local exceptions before rejecting blocked destination ranges.

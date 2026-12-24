@@ -3,8 +3,8 @@
 A rootless Linux launcher for Qwen Code.
 It runs rootless Podman with an explicitly assembled root filesystem and no
 container image. Programs and libraries come from read-only host mounts. Podman
-provides process and filesystem isolation. Podman uses pasta for networking,
-and the launcher installs an nftables destination policy before starting Qwen.
+provides process and filesystem isolation. The launcher creates the network
+namespace, installs its nftables firewall, and starts pasta before running Podman.
 
 ## Arch Linux package
 
@@ -16,15 +16,20 @@ The package builds from source with Go 1.27.3 or later and installs the launcher
 at `/usr/bin/qwen-box`. Pacman manages its sandbox dependencies, including
 Node.js 22 or later and npm. The launcher prepares Qwen Code with npm before
 starting the sandbox. Run as your ordinary user with working rootless Podman
-and crun on a Linux kernel with
-nftables support. The sandbox preserves the caller’s UID and GID with Podman’s
-`keep-id` mode. One UID/GID mapping suffices for this one-user rootfs.
+and crun on a Linux kernel with nftables support. The launcher maps the caller’s
+UID and GID to 0 in its setup user namespace to satisfy crun and Podman’s
+management path. `Podman.Run` requires effective UID 0 in that setup namespace
+and reports an error before starting Podman if called with another UID. Podman
+maps those IDs back to the caller’s original UID and GID in the workload
+namespace, preserving host workspace ownership and running Qwen with all
+capabilities dropped. Each map uses a single UID and GID.
 
 The launcher runs rootless Podman with crun and `--cgroups=disabled`.
-Each launch gets a private Podman runtime directory and container store under
-the launcher's temporary directory. Podman uses those paths for startup,
-execution, and cleanup, independently of the caller's `XDG_RUNTIME_DIR`.
-The outer Qwen container starts from a generated root filesystem and needs no image.
+The launcher owns the temporary root filesystem and health-check files. Pasta
+owns a separate temporary directory for its readiness PID file. The Podman
+runner creates its own private runtime directory and container store,
+independently of the caller's `XDG_RUNTIME_DIR`.
+The outer Qwen container starts from the generated root filesystem and needs no image.
 
 Rootless pasta needs access to `/dev/net/tun`. Podman also passes that device
 into the sandbox. Access to the device is subject to the kernel's namespace
@@ -224,11 +229,12 @@ their equivalents under the well-known NAT64 prefix.
 | `config.go` | Git repository discovery, state paths, environment |
 | `tools/tools.go` | Host executable discovery |
 | `tools/podman.go` | Podman commands, bind mounts, and private runtime storage |
-| `tools/qwen.go`, `tools/qwen_state.go` | Qwen version selection, npm commands, and sandbox configuration |
+| `tools/pasta.go` | pasta configuration for the launcher-managed network namespace |
+| `tools/npm.go`, `tools/qwen_state.go` | npm installation and Qwen sandbox configuration |
 | `firewall.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs and workload selection |
 | `filegen/` | Sandbox file generation from embedded templates in `filegen/data/` |
-| `supervisor.go` | Podman setup, workload execution, cancellation, and container cleanup |
+| `supervisor.go` | Namespace setup, pasta and Podman lifecycle, and cleanup |
 | `check.go` | Native Go sandbox health-check, including Qwen installation and execution |
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |
 
@@ -267,15 +273,18 @@ permissions alone would not make those paths writable. These tmpfs filesystems
 are separate from the launcher's `/tmp/qwen-box-run-*` directory and
 disappear when the container is removed.
 
-Initially only a trusted `sleep` process runs. The launcher uses
-`podman unshare` to enter Podman’s rootless user namespace. The firewall
-setup process enters the container’s private network namespace and installs
-nftables rules there. Qwen starts via ordinary `podman exec` after setup exits
-successfully.
+The setup process creates the sandbox network namespace and installs nftables
+rules on a thread in that namespace. The launcher starts pasta from the host
+network namespace and waits for its TAP setup. It then starts Podman from the
+firewalled network namespace and runs Qwen as the container’s workload.
+The setup process also enables ping sockets for the workload GID when
+`/proc/sys` is writable.
 
-The launcher attempts to remove the container after the workload exits, fails,
-or is canceled. Abrupt termination such as
-`SIGKILL` bypasses the launcher’s cleanup.
+The Podman runner removes the container before deleting its runtime directory.
+If removal fails, it reports and retains the store path for cleanup. Pasta's
+runner removes its directory after reaping the relay. The launcher removes its
+root filesystem and health-check files after both runners finish. Abrupt
+termination such as `SIGKILL` bypasses cleanup.
 
 The project, shared launcher cache, and shared launcher Qwen state are writable. The
 project's root `.git` directory or file, selected host Qwen configuration,
@@ -288,48 +297,46 @@ services have their own scope.
 ## Podman options and environment
 
 The launcher passes these global options to every Podman command in a run.
-This keeps startup, firewall setup, workload execution, and cleanup in the
-same local Podman instance. [Podman global options](https://docs.podman.io/en/latest/markdown/podman.1.html)
+This keeps workload startup and cleanup in the same local Podman store. [Podman global options](https://docs.podman.io/en/latest/markdown/podman.1.html)
 
 | Option | Why qwen-box sets it |
 | --- | --- |
-| `--remote=false` | Forces the local engine so PID inspection and namespace setup refer to this machine. |
+| `--remote=false` | Forces the local engine so it can inherit the launcher’s prepared network namespace. |
 | `--runtime=crun` | Selects the runtime used for rootless execution with container cgroups disabled. |
 | `--cgroup-manager=cgroupfs` | Keeps Podman’s cgroup manager independent of a systemd user session. |
 | `--storage-driver=vfs` | Uses a predictable storage driver without requiring overlay mounts for launcher bookkeeping. |
-| `--root <run-dir>/podman/storage` | Keeps Podman’s database and OCI container configuration in the per-run directory, even when the container uses an external rootfs. |
-| `--runroot <run-dir>/podman/runroot` | Keeps temporary storage state such as mount bookkeeping and PID files in that same run directory. |
-| `--tmpdir <run-dir>/podman/libpod/tmp` | Gives Libpod a private directory for its runtime files. |
+| `--root <podman-dir>/storage` | Keeps Podman’s database and OCI container configuration in its private directory, even when the container uses an external rootfs. |
+| `--runroot <podman-dir>/runroot` | Keeps temporary storage state such as mount bookkeeping and PID files in that same directory. |
+| `--tmpdir <podman-dir>/libpod/tmp` | Gives Libpod a private directory for its runtime files. |
 
 These environment overrides apply to the launcher’s Podman processes.
 
 | Variable | Why qwen-box sets it |
 | --- | --- |
-| `XDG_RUNTIME_DIR=<run-dir>/podman` | Keeps rootless runtime files that Podman derives from this variable in the per-run directory. |
-| `TMPDIR=<run-dir>/podman` | Keeps Podman’s general temporary files with the rest of the run state. |
+| `XDG_RUNTIME_DIR=<podman-dir>` | Keeps rootless runtime files that Podman derives from this variable in its private directory. |
+| `TMPDIR=<podman-dir>` | Keeps Podman’s general temporary files with the rest of its run state. |
 | `PODMAN_NO_PAUSE_PROCESS=1` | Avoids keeping a rootless pause process alive after the launcher removes the run directory. |
 | `CONTAINERS_STORAGE_CONF=/dev/null` | Prevents the host storage configuration from adding other stores to the explicitly configured launcher storage. |
+| `_CONTAINERS_USERNS_CONFIGURED=done` | Tells Podman that the launcher has already established its management user namespace. |
+| `_CONTAINERS_ROOTLESS_UID`, `_CONTAINERS_ROOTLESS_GID` | Give Podman the caller’s original IDs for its rootless runtime bookkeeping. |
 
 ### Container creation
 
-`podman run` starts the idle container that will receive the firewall and then run
-Qwen. [Podman run options](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
+`podman run` starts Qwen after the launcher has configured the firewall and TAP. [Podman run options](https://docs.podman.io/en/latest/markdown/podman-run.1.html)
 
 | Option | Why qwen-box sets it |
 | --- | --- |
-| `--detach` | Returns control to the supervisor while the idle process keeps the container alive for firewall setup. |
 | `--rm` | Lets Podman remove the container when its main process exits. |
-| `--name <generated-name>` | Gives inspection, workload execution, and cleanup the same unique container identifier. |
+| `--name <generated-name>` | Gives workload startup and cleanup the same unique container identifier. |
 | `--rootfs` | Uses the generated root filesystem directly, with no container image. |
 | `--read-only` | Protects the root filesystem while explicit writable mounts supply the home, workspace, and temporary directories. |
 | `--cgroups=disabled` | Starts the container without creating a per-container cgroup, so startup needs no delegated cgroup subtree. |
 | `--cap-drop=all` | Starts the workload with an empty capability set, including no network administration capability. |
 | `--security-opt=no-new-privileges` | Prevents executables from gaining privileges through set-user-ID bits or file capabilities. |
 | `--security-opt=label=disable` | Disables SELinux label separation for this container so it can use the existing host bind mounts without relabeling them. |
-| `--userns=keep-id` | Preserves the caller’s UID and GID for workspace access and single-ID mappings in child user namespaces. |
+| `--uidmap=<uid>:0:1`, `--gidmap=<gid>:0:1`, `--user=<uid>:<gid>` | Reverse the setup mapping so crun can manage the container as namespace UID 0 while the workload runs as the original caller. |
 | `--pid=private`, `--ipc=private`, `--uts=private` | Isolate the container’s process IDs, IPC, and hostname from the host. |
-| `--sysctl=net.ipv4.ping_group_range=<gid> <gid>` | Gives the mapped group access to ping sockets without adding a capability to the workload. |
-| `--network=pasta:…` | Connects the private network namespace through rootless pasta. The options below fix the guest addressing and mappings. |
+| `--network=host` | Inherits the pre-created network namespace from the Podman process. |
 | `--device=/dev/net/tun:/dev/net/tun:rw` | Gives nested rootless networking access to the TUN device subject to namespace capability checks. |
 | `--no-hosts` | Preserves the launcher’s generated `/etc/hosts` and suppresses Podman’s automatic host entries. |
 | `--no-hostname` | Preserves the launcher’s generated `/etc/hostname`. |
@@ -341,15 +348,21 @@ Qwen. [Podman run options](https://docs.podman.io/en/latest/markdown/podman-run.
 | `--workdir <workspace-directory>` | Starts the workload in the same project subdirectory from which the launcher was invoked. |
 | `--mount type=bind,src=…,dst=…` | Exposes each selected file or directory at its intended path. The launcher adds `ro=true` to inputs the workload must leave read-only. |
 | `--env NAME=value` | Supplies only the launcher-selected values listed below. |
-| `--` | Ends option parsing before the rootfs path and the idle `sleep infinity` command. |
+| `--interactive` | Makes the caller’s stdin available to the workload, including when input is piped. |
+| `--tty` | Allocates a terminal when the caller’s stdin and stdout are both terminals. |
+| `--` | Ends option parsing before the rootfs path and workload command. |
 
-Podman passes the following options through to pasta. [Podman networking options](https://docs.podman.io/en/latest/markdown/podman-run.1.html#network-mode-net) · [pasta manual](https://man.archlinux.org/man/passt.1.en)
+The launcher runs pasta separately with these options. [pasta manual](https://man.archlinux.org/man/passt.1.en)
 
 | Option | Why qwen-box sets it |
 | --- | --- |
+| `--foreground`, `--no-netns-quit` | Let the launcher supervise and stop the pasta process. |
+| `--quiet` | Prints pasta errors while suppressing routine setup messages. |
+| `--netns-only`, `--netns <path>`, `--config-net` | Attach and configure the TAP in the launcher’s existing network namespace. |
+| `--runas 0:0` | Keep the caller’s mapped identity in the setup user namespace. |
+| `--pid <pasta-dir>/pasta.pid` | Signals that setup finished before the launcher starts Podman. |
 | `-a 10.0.2.100 -n 24 -g 10.0.2.2`, `-a fd00:2::100 -g fd00:2::2` | Assign fixed guest addresses and gateways so copying a host address into the guest cannot shadow an explicitly allowed host endpoint. |
 | `--no-map-gw` | Keeps the guest gateway address from acting as an alias for host loopback services. |
-| `--dns-forward 10.0.2.100`, `--map-guest-addr fd00:2::100` | Replace Podman’s automatic DNS-forwarding and host-alias addresses with addresses that route locally inside the guest. The launcher supplies its own resolver and hosts files. |
 | `--dns none`, `--search none` | Suppress resolver and search-domain advertisements from pasta. |
 | `-t none -u none -T none -U none` | Disable automatic TCP and UDP port forwarding in both directions. |
 
@@ -369,15 +382,11 @@ Podman passes the following options through to pasta. [Podman networking options
 
 | Command option | Why qwen-box sets it |
 | --- | --- |
-| `info --format '{{.Host.Security.Rootless}}'` | Asks for the rootless status alone so the launcher can check it before starting the container. |
-| `inspect --format '{{.State.Pid}}'` | Reads the running container’s PID so the firewall helper can open its network namespace. |
-| `exec --interactive` | Makes the caller’s stdin available to the workload, including when input is piped. |
-| `exec --tty` | Allocates a terminal only when the caller’s stdin and stdout are both terminals. |
 | `rm --force` | Stops and removes a container that is still running at cleanup. |
 | `rm --ignore` | Lets cleanup succeed if the container was already removed or startup failed before creating it. |
 | `rm --time 3` | Gives the container up to three seconds to stop before Podman forcibly terminates it. |
 
-[Podman exec options](https://docs.podman.io/en/latest/markdown/podman-exec.1.html) · [Podman rm options](https://docs.podman.io/en/latest/markdown/podman-rm.1.html)
+[Podman rm options](https://docs.podman.io/en/latest/markdown/podman-rm.1.html)
 
 ## Validation
 
@@ -387,7 +396,7 @@ go vet ./...
 ```
 
 Tests cover policy, project selection, environment filtering, Qwen configuration,
-sandbox plans, and Podman startup/failure/cancellation handling. The
+sandbox files, and Podman exit status and cancellation handling. The
 `health-check` mode checks actual filesystem/network isolation, writable
 project/cache/Qwen state, and Node.js and selected Qwen version execution on a
 configured Linux host.

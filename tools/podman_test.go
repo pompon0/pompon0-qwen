@@ -22,8 +22,9 @@ func TestContainerConfigRunArguments(t *testing.T) {
 			settings: {Source: settings},
 		},
 	}
-	args := sandbox.runArguments()
-	for _, flag := range []string{"--rootfs", "--read-only", "--cgroups=disabled", "--cap-drop=all", "--security-opt=no-new-privileges", "--userns=keep-id", "--http-proxy=false", pastaNetwork, "--device=/dev/net/tun:/dev/net/tun:rw", "--no-hosts", "--no-hostname", "--dns=none"} {
+	cmd := []string{"/usr/bin/node", "/opt/qwen-code/node_modules/.bin/qwen"}
+	args := sandbox.runArguments(PodmanUser{UID: 1000, GID: 1001}, cmd, []string{"--interactive"})
+	for _, flag := range []string{"--rootfs", "--read-only", "--cgroups=disabled", "--cap-drop=all", "--security-opt=no-new-privileges", "--uidmap=1000:0:1", "--gidmap=1001:0:1", "--user=1000:1001", "--network=host", "--http-proxy=false", "--device=/dev/net/tun:/dev/net/tun:rw", "--no-hosts", "--no-hostname", "--dns=none", "--interactive"} {
 		if !slices.Contains(args, flag) {
 			t.Errorf("missing %s", flag)
 		}
@@ -38,9 +39,9 @@ func TestContainerConfigRunArguments(t *testing.T) {
 			t.Errorf("missing option %s %q", flag, value)
 		}
 	}
-	wantCommand := []string{"--", sandbox.RootFS.String(), "/usr/bin/sleep", "infinity"}
+	wantCommand := append([]string{"--", sandbox.RootFS.String()}, cmd...)
 	if len(args) < len(wantCommand) || !slices.Equal(args[len(args)-len(wantCommand):], wantCommand) {
-		t.Fatalf("container must start only trusted sleep: %v", args)
+		t.Fatalf("container must start the workload: %v", args)
 	}
 
 	var mounts [][]string

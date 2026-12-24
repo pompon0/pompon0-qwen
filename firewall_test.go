@@ -2,7 +2,6 @@ package main
 
 import (
 	"net/netip"
-	"os"
 	"reflect"
 	"slices"
 	"strings"
@@ -11,21 +10,20 @@ import (
 	"github.com/google/nftables/expr"
 )
 
-func TestReadFirewallRejectsInvalidJSON(t *testing.T) {
+func TestReadSandboxLaunchRejectsInvalidJSON(t *testing.T) {
 	for _, input := range []string{
 		``,
 		`{`,
 		`{"Unknown":true}`,
-		`{"Blocked":["invalid"]}`,
+		`{"Firewall":{"Blocked":["invalid"]}}`,
 	} {
-		if _, err := readFirewall(strings.NewReader(input)); err == nil {
+		if _, err := readSandboxLaunch(strings.NewReader(input)); err == nil {
 			t.Fatalf("accepted invalid firewall input %q", input)
 		}
 	}
 }
 
 func TestInstallFirewallRejectsInvalidPolicyEntries(t *testing.T) {
-	pid := containerPID(os.Getpid())
 	for _, test := range []struct {
 		input, want string
 	}{
@@ -34,12 +32,12 @@ func TestInstallFirewallRejectsInvalidPolicyEntries(t *testing.T) {
 		{`{"Allowed":["192.168.1.50:0"]}`, "invalid allowed endpoint"},
 		{`{"Allowed":["[fe80::1%eth0]:8000"]}`, "invalid allowed endpoint"},
 	} {
-		policy, err := readFirewall(strings.NewReader(test.input))
+		plan, err := readSandboxLaunch(strings.NewReader(`{"Firewall":` + test.input + `}`))
 		if err != nil {
-			t.Fatalf("readFirewall(%s): %v", test.input, err)
+			t.Fatalf("readSandboxLaunch(%s): %v", test.input, err)
 		}
-		if err := pid.InstallFirewall(policy); err == nil || !strings.HasPrefix(err.Error(), test.want) {
-			t.Errorf("InstallFirewall(%s) = %v, want %q", test.input, err, test.want)
+		if err := plan.Firewall.install(); err == nil || !strings.HasPrefix(err.Error(), test.want) {
+			t.Errorf("install(%s) = %v, want %q", test.input, err, test.want)
 		}
 	}
 }

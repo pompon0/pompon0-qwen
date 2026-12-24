@@ -10,7 +10,6 @@ import (
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
-	"golang.org/x/sys/unix"
 )
 
 // runSandbox resolves endpoint names before starting any workload.
@@ -56,18 +55,18 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	if err := writeRunFiles(runDir, config.Home, invocation.Mode, config.Hosts); err != nil {
 		return err
 	}
-	var workload []string
+	var cmd []string
 	switch invocation.Mode {
 	case ModeQwen:
 		entryPoint := tools.QwenInstallPath.Join(qwenInstallation.EntryPoint)
-		workload = append([]string{config.Tools.Node.String(), entryPoint.String()}, invocation.Arguments...)
+		cmd = append([]string{config.Tools.Node.String(), entryPoint.String()}, invocation.Arguments...)
 	case ModeHealthCheck:
-		workload = []string{sandboxLauncherPath.String(), string(ModeHealthCheckProbe), runDir.Join("host-canary").String(), qwenInstallation.EntryPoint}
+		cmd = []string{sandboxLauncherPath.String(), string(ModeHealthCheckProbe), runDir.Join("host-canary").String(), qwenInstallation.EntryPoint}
 	default:
 		return fmt.Errorf("unknown sandbox mode %q", invocation.Mode)
 	}
 	policy := Firewall{Blocked: localPrefixes, Allowed: config.Localnet}
-	return runSandboxContainer(ctx, *config, runDir, qwenInstallation.Directory, workload, policy)
+	return runSandboxContainer(ctx, *config, runDir, qwenInstallation.Directory, cmd, policy)
 }
 
 // writeRunFiles assembles the externally managed rootfs passed to Podman; it
@@ -99,15 +98,4 @@ func writeRunFiles(runDir, home utils.AbsPath, mode Mode, hosts map[tcp.Host][]n
 		}
 	}
 	return nil
-}
-
-// interactiveArguments requests a TTY only when both stdin and stdout are terminals.
-func interactiveArguments() []string {
-	args := []string{"--interactive"}
-	if _, err := unix.IoctlGetTermios(int(os.Stdin.Fd()), unix.TCGETS); err == nil {
-		if _, err := unix.IoctlGetTermios(int(os.Stdout.Fd()), unix.TCGETS); err == nil {
-			args = append(args, "--tty")
-		}
-	}
-	return args
 }

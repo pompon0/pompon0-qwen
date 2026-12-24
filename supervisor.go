@@ -1,26 +1,28 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/scope"
+	"golang.org/x/sys/unix"
 )
 
-const shutdownTimeout = 3 * time.Second
-
 // runSandboxContainer configures the container, applies the firewall, and reaps the workload before cleanup.
-func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstallation utils.AbsPath, workload []string, policy Firewall) (err error) {
+func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstallation utils.AbsPath, cmd []string, policy Firewall) error {
 	name := tools.ContainerName("qwen-box-" + strings.ToLower(rand.Text()))
 	mounts := map[utils.AbsPath]tools.Mount{
 		config.Home:    {Source: config.sandboxHome(), Writable: true},
@@ -71,78 +73,132 @@ func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstall
 		Environment:      config.Environment(),
 		Mounts:           mounts,
 	}
-	podman := tools.Podman{Executable: config.Tools.Podman, RuntimeDirectory: runDir.Join("podman")}
-	if err := podman.Prepare(); err != nil {
-		return err
+	plan := sandboxLaunch{
+		Podman: tools.Podman{Executable: config.Tools.Podman,
+			User: tools.PodmanUser{UID: os.Getuid(), GID: os.Getgid()}},
+		Pasta:     tools.Pasta{Executable: config.Tools.Pasta},
+		Container: container,
+		Cmd:       cmd,
+		Firewall:  policy,
 	}
-	// Verify that podman supports rootless mode.
-	rootless, err := podman.Run(ctx, strings.NewReader(""), "info", "--format", "{{.Host.Security.Rootless}}")
-	if err != nil {
-		return err
-	}
-	if rootless != "true" {
-		return errors.New("Podman must use a local rootless engine")
-	}
-	// Cleanup also covers partial create/setup failures. Killing an attached
-	// Podman CLI alone does not guarantee that its container has stopped.
-	defer func() {
-		// Cleanup must outlive cancellation.
-		if _, cleanupErr := podman.Run(context.WithoutCancel(ctx), strings.NewReader(""), "rm", "--force", "--ignore", "--time", "3", string(container.Name)); cleanupErr != nil {
-			err = errors.Join(err, fmt.Errorf("remove sandbox container: %w", cleanupErr))
-		}
-	}()
-	// Start only the trusted idle process. Qwen starts after firewall setup
-	// with the container's empty capability set.
-	if err := podman.StartSandbox(ctx, container); err != nil {
-		return err
-	}
-	// Only the trusted setup process needs privileges inside the container.
-	if err := installFirewall(ctx, podman, container.Name, launcher, policy); err != nil {
-		return err
-	}
-	args := append([]string{"exec"}, interactiveArguments()...)
-	args = append(args, string(container.Name))
-	args = append(args, workload...)
-	cmd := podman.Command(ctx, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	// Allow graceful shutdown on cancellation, then force termination after the
-	// grace period. Run waits for the CLI to be reaped before container cleanup.
-	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	cmd.WaitDelay = shutdownTimeout
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		// Normalize at the process boundary so callers need no knowledge of
-		// exec.ExitError or the kernel's separate signal termination status.
-		if exited, ok := errors.AsType[*exec.ExitError](err); ok {
-			if status, ok := exited.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-				return codeError(128 + int(status.Signal()))
-			}
-			return codeError(exited.ExitCode())
-		}
-		return fmt.Errorf("run Podman workload: %w", err)
-	}
-	return nil
+	return plan.start(ctx, launcher, runDir)
 }
 
-// installFirewall passes the policy to the trusted setup command in Podman's rootless user namespace.
-func installFirewall(ctx context.Context, podman tools.Podman, containerName tools.ContainerName, launcher utils.AbsPath, policy Firewall) error {
-	var input bytes.Buffer
-	if err := json.NewEncoder(&input).Encode(policy); err != nil {
-		return fmt.Errorf("encode firewall policy: %w", err)
+type sandboxLaunch struct {
+	Podman    tools.Podman
+	Pasta     tools.Pasta
+	Container tools.ContainerConfig
+	Cmd       []string
+	Firewall  Firewall
+}
+
+func readSandboxLaunch(input io.Reader) (sandboxLaunch, error) {
+	var plan sandboxLaunch
+	decoder := json.NewDecoder(input)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&plan); err != nil {
+		return sandboxLaunch{}, fmt.Errorf("Decode(sandbox setup): %w", err)
 	}
-	// The rootless Podman user namespace can administer the container's
-	// network namespace even when keep-id leaves UID 0 unmapped inside it.
-	pid, err := podman.Run(ctx, strings.NewReader(""), "inspect", "--format", "{{.State.Pid}}", string(containerName))
+	return plan, nil
+}
+
+// start creates the management user namespace and passes setup data on fd 3,
+// leaving stdin available for the interactive workload.
+func (plan sandboxLaunch) start(ctx context.Context, launcher, runDir utils.AbsPath) error {
+	file, err := os.CreateTemp(runDir.String(), "setup-")
 	if err != nil {
-		return err
+		return fmt.Errorf("CreateTemp(sandbox setup): %w", err)
 	}
-	if _, err := parseContainerPID(pid); err != nil {
-		return err
+	defer file.Close()
+	if err := os.Remove(file.Name()); err != nil {
+		return fmt.Errorf("Remove(sandbox setup): %w", err)
 	}
-	if _, err := podman.Run(ctx, &input, "unshare", launcher.String(), string(ModeNetworkSetup), pid); err != nil {
-		return fmt.Errorf("network setup: %w", err)
+	if err := json.NewEncoder(file).Encode(plan); err != nil {
+		return fmt.Errorf("Encode(sandbox setup): %w", err)
 	}
-	return nil
+	if _, err := file.Seek(0, 0); err != nil {
+		return fmt.Errorf("Seek(sandbox setup): %w", err)
+	}
+
+	cmd := exec.CommandContext(ctx, launcher.String(), string(ModeNetworkSetup))
+	cmd.ExtraFiles = []*os.File{file}
+	// The management process needs namespace UID 0 for Podman and crun.
+	// Podman maps it back to the caller's numeric identity for the workload.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: plan.Podman.User.UID, Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: plan.Podman.User.GID, Size: 1}},
+	}
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	// Leave time for the helper to reap Podman and run its cleanup command.
+	cmd.WaitDelay = 40 * time.Second
+	return workloadStatus(ctx, cmd.Run())
+}
+
+// runNetworkSetup creates and firewalls a new network namespace before running Podman.
+func runNetworkSetup(ctx context.Context, plan sandboxLaunch) error {
+	if uid := os.Geteuid(); uid != 0 {
+		return fmt.Errorf("network setup requires effective UID 0 in the setup user namespace, got %d", uid)
+	}
+	return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
+		runtime.LockOSThread()
+		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+			runtime.UnlockOSThread()
+			return fmt.Errorf("Unshare(sandbox network namespace): %w", err)
+		}
+		// Keep this thread in the new network namespace. Podman inherits it,
+		// and the Go runtime discards the thread when this goroutine exits.
+		if err := plan.Firewall.install(); err != nil {
+			return err
+		}
+		const pingGroupRange = "/proc/sys/net/ipv4/ping_group_range"
+		// GID 0 here maps to the workload's original GID in its user namespace.
+		if err := os.WriteFile(pingGroupRange, []byte("0 0\n"), 0o600); err != nil {
+			if !errors.Is(err, unix.EROFS) {
+				return fmt.Errorf("WriteFile(ping_group_range): %w", err)
+			}
+			// A nested launcher can inherit a read-only /proc/sys mount.
+			slog.DebugContext(ctx, "cannot enable unprivileged ping sockets on read-only procfs")
+		}
+		const proc utils.AbsPath = "/proc"
+		netns := proc.Join(fmt.Sprintf("%d/task/%d/ns/net", os.Getpid(), unix.Gettid()))
+		ready := make(chan struct{})
+		s.SpawnBg(func() error {
+			// This goroutine starts on a different thread with the host network.
+			return plan.Pasta.Run(ctx, netns, ready)
+		})
+		if _, _, err := utils.RecvOrClosed(ctx, ready); err != nil {
+			return err
+		}
+		stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
+		return workloadStatus(ctx, plan.Podman.Run(ctx, plan.Container, plan.Cmd, stdio))
+	})
+}
+
+// workloadStatus normalizes process exit codes at the launcher boundary.
+func workloadStatus(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		if errors.Is(err, ctx.Err()) {
+			return err
+		}
+		if _, ok := err.(*exec.ExitError); ok {
+			return ctx.Err()
+		}
+		return errors.Join(ctx.Err(), err)
+	}
+	if exited, ok := errors.AsType[*exec.ExitError](err); ok {
+		code := exited.ExitCode()
+		if status, ok := exited.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			code = 128 + int(status.Signal())
+		}
+		if err != exited {
+			return errors.Join(codeError(code), err)
+		}
+		return codeError(code)
+	}
+	return fmt.Errorf("run sandbox process: %w", err)
 }

@@ -6,7 +6,7 @@ uses a different name. This VCS package needs no release tags: `pkgver()` uses
 the upstream commit count and abbreviated commit ID.
 
 The package installs `/usr/bin/qwen-box` and its documentation. Pacman
-manages the launcher and its sandbox dependencies, including crun, Node.js 22 or later,
+manages the launcher and its sandbox dependencies, including crun, pasta, Node.js 22 or later,
 and npm. Before starting the sandbox, the launcher prepares the release or
 dist-tag selected by `--qwen-version` (default `latest`). The launcher uses the
 host npm configuration and disables lifecycle scripts during setup. It mounts
@@ -36,12 +36,12 @@ Runtime mounting structure:
 
 See the main README for the complete mount layout and cleanup behavior.
 
-The launcher selects crun, disables per-container cgroups, and uses a private
-Podman runtime directory and container store for each launch.
+The launcher selects crun and disables per-container cgroups. The Podman and
+pasta runners use separate private directories for their runtime files.
 
 The launcher resolves endpoint names on the host and writes them to the
-sandbox's `/etc/hosts` before launch. Podman uses rootless pasta for networking,
-and the launcher installs the egress firewall before starting Qwen. Local
+sandbox's `/etc/hosts` before launch. The launcher installs the egress firewall
+and starts pasta before handing the network namespace to Podman. Local
 network exceptions require the
 launcher's explicit comma-separated
 `--localnet host:port,...` flag. Literal IPs and DNS names are accepted; names are

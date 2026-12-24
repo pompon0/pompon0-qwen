@@ -2,11 +2,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"net/netip"
 	"os"
-	"slices"
+	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,14 +17,51 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 )
 
-func fakePodman(t *testing.T) (Config, utils.AbsPath) {
+// runPodmanTestInSetupNamespace lets the test exercise Run under the launcher's UID mapping.
+func runPodmanTestInSetupNamespace(t *testing.T) bool {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		return true
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	output, err := cmd.CombinedOutput()
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		t.Skipf("cannot create the setup user namespace: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("run Podman test in setup user namespace: %v\n%s", err, output)
+	}
+	return false
+}
+
+func TestPodmanRunRequiresSetupUID(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("requires a nonzero effective UID")
+	}
+	podman := tools.Podman{Executable: "/missing-podman"}
+	err := podman.Run(t.Context(), tools.ContainerConfig{}, []string{"/usr/bin/true"}, utils.None[tools.Stdio]())
+	if err == nil || !strings.Contains(err.Error(), "requires effective UID 0 in the setup user namespace") {
+		t.Fatalf("expected a setup UID error, got %v", err)
+	}
+}
+
+func fakePodman(t *testing.T) (tools.Podman, tools.ContainerConfig, utils.AbsPath) {
 	t.Helper()
 	directory := testTempDir(t)
 	executable := directory.Join("podman-fixture")
 	const script = `#!/bin/bash
 set -eu
 fixture_dir="${0%/*}"
-[[ $XDG_RUNTIME_DIR == "$fixture_dir/podman" ]]
+[[ $XDG_RUNTIME_DIR == /tmp/qwen-box-podman-* && -d $XDG_RUNTIME_DIR ]]
 [[ $TMPDIR == "$XDG_RUNTIME_DIR" ]]
 [[ $PODMAN_NO_PAUSE_PROCESS == 1 ]]
 [[ $CONTAINERS_STORAGE_CONF == /dev/null ]]
@@ -34,88 +70,43 @@ fixture_dir="${0%/*}"
 [[ $9 == --tmpdir && ${10} == "$XDG_RUNTIME_DIR/libpod/tmp" ]]
 shift 10
 case "$1" in
- info) if [[ -f "$fixture_dir/rootful" ]]; then echo false; else echo true; fi ;;
- run) echo test-container ;;
- inspect) echo 123 ;;
- unshare)
-  cat > "$fixture_dir/rules"
-  if [[ -f "$fixture_dir/fail-network" ]]; then echo setup-failed >&2; exit 7; fi ;;
- exec)
-  shift
-  while [[ $1 == --* ]]; do shift; done
-  shift
+ run)
+  printf '%s' "$XDG_RUNTIME_DIR" > "$fixture_dir/runtime-dir"
+  printf '%s\n' "$@" > "$fixture_dir/run-args"
+  while [[ $1 != -- ]]; do shift; done
+  shift 2
   exec "$@" ;;
- rm) touch "$fixture_dir/removed" ;;
+ rm)
+  [[ $(< "$fixture_dir/runtime-dir") == "$XDG_RUNTIME_DIR" ]]
+  touch "$fixture_dir/removed" ;;
  *) exit 9 ;;
 esac
 `
 	if err := os.WriteFile(executable.String(), []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	config := Config{
-		Project:          directory.Join("project"),
-		Home:             directory.Join("home"),
-		WorkingDirectory: directory.Join("project"),
-		Tools:            tools.Tools{Podman: executable},
-	}
-	for _, path := range []utils.AbsPath{config.Project.Join(".git"), config.sandboxHome(), directory.Join("qwen")} {
-		if _, err := path.MkdirAll(0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := writeRunFiles(directory, config.Home, ModeQwen, nil); err != nil {
-		t.Fatal(err)
-	}
-	return config, directory
+	podman := tools.Podman{Executable: executable, User: tools.PodmanUser{UID: os.Getuid(), GID: os.Getgid()}}
+	return podman, tools.ContainerConfig{Name: "test-sandbox", RootFS: directory.Join("rootfs")}, directory
 }
 
-func TestPodmanSetupBeforeWorkloadAndExitStatus(t *testing.T) {
-	t.Setenv("XDG_RUNTIME_DIR", "/another/runtime")
-	config, directory := fakePodman(t)
-	policy := Firewall{
-		Blocked: localPrefixes,
-		Allowed: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:11434"), netip.MustParseAddrPort("[fd12::50]:8000")},
-	}
-	workload := []string{"/bin/bash", "-c", "test -f '" + directory.Join("rules").String() + "' || exit 99; exit 23"}
-	err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), workload, policy)
-	if code, ok := errors.AsType[codeError](err); !ok || code.exitCode() != 23 {
-		t.Fatalf("expected workload status 23, got %v", err)
-	}
+func verifyPodmanCleanup(t *testing.T, directory utils.AbsPath) {
+	t.Helper()
 	if _, err := os.Stat(directory.Join("removed").String()); err != nil {
 		t.Fatal("container was not removed", err)
 	}
-	data, err := os.ReadFile(directory.Join("rules").String())
+	path, err := os.ReadFile(directory.Join("runtime-dir").String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	var received Firewall
-	if err := json.Unmarshal(data, &received); err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(received.Blocked, policy.Blocked) || !slices.Equal(received.Allowed, policy.Allowed) {
-		t.Fatalf("setup received a different policy: %+v", received)
-	}
-}
-
-func TestPodmanSetupFailureDoesNotLaunchWorkload(t *testing.T) {
-	config, directory := fakePodman(t)
-	if err := os.WriteFile(directory.Join("fail-network").String(), []byte("fail"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	marker := directory.Join("workload")
-	err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), []string{"/usr/bin/touch", marker.String()}, Firewall{})
-	if err == nil || !strings.Contains(err.Error(), "network setup") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if _, err := os.Stat(marker.String()); !os.IsNotExist(err) {
-		t.Fatal("workload ran before firewall setup")
-	}
-	if _, err := os.Stat(directory.Join("removed").String()); err != nil {
-		t.Fatal("failed container was not removed", err)
+	if _, err := os.Stat(string(path)); !os.IsNotExist(err) {
+		t.Fatalf("Podman runtime directory still exists: %q, %v", path, err)
 	}
 }
 
 func TestPodmanCancellationRemovesContainer(t *testing.T) {
+	if !runPodmanTestInSetupNamespace(t) {
+		return
+	}
 	for _, test := range []struct {
 		name, prefix string
 	}{
@@ -123,7 +114,7 @@ func TestPodmanCancellationRemovesContainer(t *testing.T) {
 		{name: "requires SIGKILL", prefix: "trap '' TERM; "},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			config, directory := fakePodman(t)
+			podman, container, directory := fakePodman(t)
 			pidPath := directory.Join("workload.pid")
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -135,15 +126,13 @@ func TestPodmanCancellationRemovesContainer(t *testing.T) {
 					cancel()
 					return nil
 				})
-				workload := []string{"/bin/bash", "-c", test.prefix + "echo $$ > '" + pidPath.String() + "'; exec sleep 30"}
-				return runSandboxContainer(ctx, config, directory, directory.Join("qwen"), workload, Firewall{})
+				cmd := []string{"/bin/bash", "-c", test.prefix + "echo $$ > '" + pidPath.String() + "'; exec sleep 30"}
+				return workloadStatus(ctx, podman.Run(ctx, container, cmd, utils.None[tools.Stdio]()))
 			})
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("unexpected cancellation: %v", err)
 			}
-			if _, err := os.Stat(directory.Join("removed").String()); err != nil {
-				t.Fatal("canceled container was not removed", err)
-			}
+			verifyPodmanCleanup(t, directory)
 			data, err := os.ReadFile(pidPath.String())
 			if err != nil {
 				t.Fatal(err)
@@ -160,6 +149,9 @@ func TestPodmanCancellationRemovesContainer(t *testing.T) {
 }
 
 func TestPodmanWorkloadExitStatus(t *testing.T) {
+	if !runPodmanTestInSetupNamespace(t) {
+		return
+	}
 	for _, test := range []struct {
 		name, command string
 		want          int
@@ -169,10 +161,16 @@ func TestPodmanWorkloadExitStatus(t *testing.T) {
 		{name: "signal", command: "kill -TERM $$", want: 143},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			config, directory := fakePodman(t)
-			err := runSandboxContainer(t.Context(), config, directory, directory.Join("qwen"), []string{"/bin/bash", "-c", test.command}, Firewall{})
-			if _, err := os.Stat(directory.Join("removed").String()); err != nil {
-				t.Fatal("container was not removed", err)
+			podman, container, directory := fakePodman(t)
+			cmd := []string{"/bin/bash", "-c", test.command}
+			err := workloadStatus(t.Context(), podman.Run(t.Context(), container, cmd, utils.None[tools.Stdio]()))
+			verifyPodmanCleanup(t, directory)
+			args, readErr := os.ReadFile(directory.Join("run-args").String())
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if strings.Contains(string(args), "\n--interactive\n") || strings.Contains(string(args), "\n--tty\n") {
+				t.Fatal("unattended Podman run used terminal flags")
 			}
 			if test.want == 0 {
 				if err != nil {
@@ -184,5 +182,42 @@ func TestPodmanWorkloadExitStatus(t *testing.T) {
 				t.Fatalf("expected codeError(%d), got %v", test.want, err)
 			}
 		})
+	}
+}
+
+func TestPodmanRunUsesSuppliedStdio(t *testing.T) {
+	if !runPodmanTestInSetupNamespace(t) {
+		return
+	}
+	podman, container, directory := fakePodman(t)
+	newStream := func(name string) *os.File {
+		t.Helper()
+		file, err := os.Create(directory.Join(name).String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	input, output, diagnostics := newStream("stdin"), newStream("stdout"), newStream("stderr")
+	if _, err := input.WriteString("input\n"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	cmd := []string{"/bin/bash", "-c", "read -r line && printf '%s' \"$line\" && printf diagnostic >&2"}
+	stdio := utils.Some(tools.Stdio{Stdin: input, Stdout: output, Stderr: diagnostics})
+	if err := podman.Run(t.Context(), container, cmd, stdio); err != nil {
+		t.Fatal(err)
+	}
+	for _, stream := range []struct {
+		file *os.File
+		want string
+	}{{output, "input"}, {diagnostics, "diagnostic"}} {
+		data, err := os.ReadFile(stream.file.Name())
+		if err != nil || string(data) != stream.want {
+			t.Errorf("%s = %q, %v, want %q", stream.file.Name(), data, err, stream.want)
+		}
 	}
 }

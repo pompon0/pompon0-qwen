@@ -24,7 +24,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// Podman executes the mounted test binary as the trusted network setup.
+	// The launcher re-executes the test binary as the trusted network setup.
 	// Use the production entry point before Go's test flag parser runs.
 	if len(os.Args) > 1 && os.Args[1] == string(ModeNetworkSetup) {
 		main()
@@ -67,7 +67,7 @@ func TestPodmanIntegration(t *testing.T) {
 			directory := testTempDir(t)
 			root := directory.Join("run")
 			installation := root.Join("qwen")
-			config := Config{Project: directory.Join("project"), Home: directory.Join("home"), WorkingDirectory: directory.Join("project/nested"), Tools: tools.Tools{Podman: "/usr/bin/podman", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
+			config := Config{Project: directory.Join("project"), Home: directory.Join("home"), WorkingDirectory: directory.Join("project/nested"), Tools: tools.Tools{Podman: "/usr/bin/podman", Pasta: "/usr/bin/pasta", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
 			for _, path := range []utils.AbsPath{config.Project.Join(".git"), config.WorkingDirectory, config.Home.Join(".qwen"), config.Home.Join(".cache"), config.sandboxHome(), installation} {
 				if _, err := path.MkdirAll(0o700); err != nil {
 					t.Fatal(err)
@@ -84,7 +84,7 @@ func TestPodmanIntegration(t *testing.T) {
 			if err := tools.PrepareQwenState(config.sandboxHome()); err != nil {
 				t.Fatal(err)
 			}
-			workload := []string{
+			cmd := []string{
 				"/usr/bin/env",
 				"POMPON_PODMAN_PROBE=1",
 				"POMPON_TEST_UID=" + strconv.Itoa(os.Getuid()),
@@ -138,7 +138,7 @@ func TestPodmanIntegration(t *testing.T) {
 						}
 					})
 				}
-				return runSandboxContainer(ctx, config, root, installation, workload, policy)
+				return runSandboxContainer(ctx, config, root, installation, cmd, policy)
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -147,11 +147,6 @@ func TestPodmanIntegration(t *testing.T) {
 			}
 			if data, err := os.ReadFile(config.sandboxHome().Join("shared-home-probe").String()); err != nil || string(data) != "cached" {
 				t.Fatalf("home writes did not persist: %q, %v", data, err)
-			}
-			podman := tools.Podman{Executable: config.Tools.Podman, RuntimeDirectory: root.Join("podman")}
-			containers, err := podman.Run(ctx, strings.NewReader(""), "ps", "--all", "--quiet")
-			if err != nil || containers != "" {
-				t.Fatalf("expected the sandbox's private store to have no containers, got %q, %v", containers, err)
 			}
 		})
 	}

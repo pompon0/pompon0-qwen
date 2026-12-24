@@ -9,6 +9,8 @@ pkgbase = qwen-box-git
 	makedepends = go>=2:1.27.3
 	depends = bash
 	depends = podman
+	depends = crun
+	depends = passt
 	depends = coreutils
 	depends = glibc
 	depends = nodejs>=22

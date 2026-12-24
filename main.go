@@ -66,15 +66,16 @@ func main() {
 			}
 			return runHealthCheck(ctx, utils.AbsPath(canary), tools.QwenInstallPath.Join(args.Arguments[1]), os.Stdout)
 		case ModeNetworkSetup:
-			policy, err := readFirewall(os.Stdin)
+			file := os.NewFile(3, "sandbox setup")
+			if file == nil {
+				return errors.New("missing sandbox setup descriptor")
+			}
+			plan, err := readSandboxLaunch(file)
+			_ = file.Close()
 			if err != nil {
 				return err
 			}
-			pid, err := parseContainerPID(args.Arguments[0])
-			if err != nil {
-				return err
-			}
-			return pid.InstallFirewall(policy)
+			return runNetworkSetup(ctx, plan)
 		case ModeHelp:
 			return printHelp(os.Stdout, args.Arguments)
 		default:
@@ -218,11 +219,8 @@ func parseArgs(arguments []string) (Args, error) {
 			return Args{}, fmt.Errorf("health-check accepts no positional arguments")
 		}
 	case ModeNetworkSetup:
-		if len(positionals) != 1 {
-			return Args{}, fmt.Errorf("%s requires CONTAINER_PID", result.Mode)
-		}
-		if _, err := parseContainerPID(positionals[0]); err != nil {
-			return Args{}, err
+		if len(positionals) != 0 {
+			return Args{}, fmt.Errorf("%s accepts no positional arguments", result.Mode)
 		}
 	case ModeHealthCheckProbe:
 		if len(positionals) != 2 {

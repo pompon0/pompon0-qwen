@@ -194,12 +194,11 @@ func TestHealthCheckProbeParsesFlags(t *testing.T) {
 }
 
 func TestFirewallSetupParsing(t *testing.T) {
-	args, err := parseArgs([]string{string(ModeNetworkSetup), "123"})
+	args, err := parseArgs([]string{string(ModeNetworkSetup)})
 	if err != nil || args.Mode != ModeNetworkSetup {
 		t.Fatalf("firewall setup dispatch: %+v, %v", args, err)
 	}
 	for _, arguments := range [][]string{
-		{string(ModeNetworkSetup)},
 		{string(ModeNetworkSetup), "0"},
 		{string(ModeNetworkSetup), "extra"},
 		{string(ModeNetworkSetup), "--", "extra"},
