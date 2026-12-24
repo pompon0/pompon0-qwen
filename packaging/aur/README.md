@@ -6,44 +6,49 @@ uses a different name. This VCS package needs no release tags: `pkgver()` uses
 the upstream commit count and abbreviated commit ID.
 
 The package installs `/usr/bin/qwen-box` and its documentation. Pacman
-manages the launcher and its sandbox dependencies, including Node.js 22 or later
-and npm. Qwen Code is fetched at runtime by npm inside the sandbox, using
-`--qwen-version` (default `latest`) to select a release or dist-tag. npm caches
-installations in `~/.cache/qwen-box/npm`, shared only across launcher runs.
-The host's `~/.cache/qwen-box` backs the sandbox's entire `~/.cache`, including
-Go build and module caches. No existing Qwen installation or nvm runtime is
-required. The package does not run npm, initialize Git
+manages the launcher and its sandbox dependencies, including crun, pasta, the containers-common seccomp profile, Node.js 22 or
+later, and npm. Before starting the sandbox, the launcher prepares the release or
+dist-tag selected by `--qwen-version` (default `latest`). The launcher uses the
+host npm configuration and disables lifecycle scripts during setup. It mounts
+the selected Qwen installation read-only while npm inside the sandbox uses its
+own persistent cache.
+The host's `~/.cache/qwen-box` backs the entire writable sandbox home. No existing
+Qwen installation or nvm runtime is required. The package does not run npm, initialize Git
 repositories, or change user configuration during pacman installation.
 
 Runtime mounting structure:
 
-- Host `~/.local/state/qwen-box/` → sandbox `~/.qwen/`: writable state shared
-  across all launcher runs and repositories, without an extra `qwen/` level.
+- Host `~/.cache/qwen-box/` → sandbox `HOME`: writable home shared across
+  launcher runs and repositories.
 - Selected host `~/.qwen` configuration entries → the same sandbox paths:
-  read-only overlays; credential files are seeded into writable launcher copies.
-- Host `~/.cache/qwen-box/` → sandbox `~/.cache/`: writable shared caches.
+  read-only overlays. OAuth logins performed inside the sandbox persist there.
 - Selected repository → the same absolute path: writable, except its root
   `.git` is mounted read-only.
 - Host `/usr` → sandbox `/usr`: read-only programs and libraries.
-- Launcher executable → sandbox `/opt/qwen-box`: read-only firewall setup and health-check.
+- Host `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount.
+- Launcher executable → sandbox `/opt/qwen-box`: read-only launcher and health-check.
+- Selected host npm cache entry → sandbox `/opt/qwen-code`: read-only package and dependencies.
 - `/tmp/qwen-box-run-*/rootfs/` → sandbox `/`: a temporary skeleton passed
-  to Podman with `--rootfs`, without building or downloading an image.
+  to crun through the generated OCI bundle.
 - Fresh tmpfs mounts → sandbox `/tmp` and `/run`: writable temporary files.
 - Manual Qwen sessions and ordinary host caches are not mounted. Shared state
   and caches persist; temporary mounts and skeletons are removed after the run.
 
 See the main README for the complete mount layout and cleanup behavior.
 
-DNS uses pasta's forwarder at `169.254.1.1:53` to reach the host resolver,
-including systemd-resolved and Tailscale split DNS. Podman supplies host search
-domains. Other local network exceptions require the launcher's explicit comma-separated
+The launcher runs crun directly with cgroups disabled. The crun and pasta
+runners use separate private directories for their runtime files.
+
+The launcher resolves endpoint names on the host and writes them to the
+sandbox's `/etc/hosts` before launch. The launcher installs the egress firewall
+and starts pasta before starting crun in that network namespace. Local
+network exceptions require the
+launcher's explicit comma-separated
 `--localnet host:port,...` flag. Literal IPs and DNS names are accepted; names are
-resolved on the host before the whitelist is constructed. Qwen resolves names
-independently; resolution is assumed to remain stable after startup.
+resolved on the host before the whitelist is constructed.
 Each listed port is allowed for both TCP and UDP.
 Qwen configuration and forwarded Qwen arguments never grant
-exceptions; without the flag, non-public destinations other than the DNS
-forwarder remain blocked.
+exceptions to the private address blocks.
 The blacklist uses fixed private/special-use ranges. The launcher does not
 inspect host addresses or routes and does not invoke `ip`; publicly routable
 host and LAN addresses follow the normal public-egress policy.
@@ -87,8 +92,8 @@ extra-x86_64-build
 
 The build requires Arch's `go>=2:1.27.3`, including its package epoch. Automatic
 toolchain downloads are disabled so the declared build dependency is enforced.
-Go caches are kept under `$srcdir`. The package runs unit tests and `go vet`;
-it does not start a real sandbox inside the build chroot.
+Go caches are kept under `$srcdir`. The package runs tests and `go vet`. Live
+crun tests require a build environment that permits unprivileged user namespaces.
 The `prepare()` phase downloads the versions pinned by `go.mod` and `go.sum`
 before building.
 

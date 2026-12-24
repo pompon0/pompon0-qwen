@@ -1,0 +1,38 @@
+// Package tools discovers and configures the external executables used by qwen-box.
+package tools
+
+import (
+	"fmt"
+	"os"
+
+	"github.com/pompon0/pompon0-qwen/utils"
+	"golang.org/x/sys/unix"
+)
+
+// Tools holds verified executable paths. The read-only /usr mount preserves
+// these paths inside the sandbox for Qwen and the isolation probe.
+type Tools struct {
+	Crun, Pasta, Node, NPM utils.AbsPath
+}
+
+// Discover verifies the executables at the system paths shared with the sandbox.
+func Discover() (Tools, error) {
+	// Our Arch dependencies install these executables at package-owned /usr/bin
+	// paths, preserved inside the sandbox by the read-only /usr mount.
+	t := Tools{
+		Crun:  "/usr/bin/crun",
+		Pasta: "/usr/bin/pasta",
+		Node:  "/usr/bin/node",
+		NPM:   "/usr/bin/npm",
+	}
+	for _, path := range []utils.AbsPath{t.Crun, t.Pasta, t.Node, t.NPM} {
+		info, err := os.Stat(path.String())
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			return Tools{}, fmt.Errorf("missing executable %s; see help", path)
+		}
+	}
+	if err := unix.Access(seccompProfile.String(), unix.R_OK); err != nil {
+		return Tools{}, fmt.Errorf("Access(%s): %w", seccompProfile, err)
+	}
+	return t, nil
+}

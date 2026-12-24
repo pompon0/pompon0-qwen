@@ -10,29 +10,34 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/tools"
+	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
 
-const sandboxLauncherPath = "/opt/qwen-box"
+const sandboxLauncherPath utils.AbsPath = "/opt/qwen-box"
 
 type capabilityKind string
 type capabilityMask uint64
 
 var checkedCapabilities = [...]capabilityKind{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"}
 
-func runHealthCheck(ctx context.Context, version QwenVersion, canary string, output io.Writer) error {
-	if _, err := os.Stat(canary); !errors.Is(err, os.ErrNotExist) {
+// runHealthCheck checks sandbox isolation, tool startup, and network access from inside the container.
+func runHealthCheck(ctx context.Context, canaryFilePath, qwenEntryPoint utils.AbsPath, output io.Writer) error {
+	logger := loggerFromContext(ctx)
+	if _, err := os.Stat(canaryFilePath.String()); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			return errors.New("FAIL: host canary visible")
 		}
 		return fmt.Errorf("check host canary: %w", err)
 	}
+	logger.InfoContext(ctx, "host canary is hidden")
+
 	var filesystem unix.Statfs_t
 	if err := unix.Statfs("/usr", &filesystem); err != nil {
 		return fmt.Errorf("inspect /usr: %w", err)
@@ -40,47 +45,69 @@ func runHealthCheck(ctx context.Context, version QwenVersion, canary string, out
 	if filesystem.Flags&unix.ST_RDONLY == 0 {
 		return errors.New("FAIL: /usr is not read-only")
 	}
-	status, err := os.Open("/proc/self/status")
+	logger.InfoContext(ctx, "system files are read-only", "path", "/usr")
+
+	if err := verifyCapabilities(); err != nil {
+		return err
+	}
+	logger.InfoContext(ctx, "all sandbox capability masks are empty")
+
+	if err := probeNSCreation(ctx); err != nil {
+		return err
+	}
+	logger.InfoContext(ctx, "child user and network namespaces work")
+
+	cwd, err := utils.Getwd()
 	if err != nil {
 		return err
 	}
-	err = verifyCapabilities(status)
-	_ = status.Close()
+	home, err := utils.UserHomeDir()
 	if err != nil {
 		return err
 	}
-	if err := verifyNoUserNamespaces(ctx); err != nil {
-		return err
-	}
-	cwd, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("Getwd(): %w", err)
-	}
-	for _, path := range []string{cwd, filepath.Join(os.Getenv("HOME"), ".cache"), filepath.Join(os.Getenv("HOME"), ".qwen")} {
-		if err := verifyWritableDirectory(path); err != nil {
+	for _, path := range []utils.AbsPath{cwd, home, home.Join(".qwen")} {
+		if err := probeWritableDirectory(path); err != nil {
 			return err
 		}
+		logger.InfoContext(ctx, "directory is writable", "path", path)
 	}
-	tools, err := discoverTools()
+
+	executables, err := tools.Discover()
 	if err != nil {
 		return err
 	}
-	for _, command := range [][]string{{tools.Node, "--version"}, tools.qwenCommand(version, []string{"--version"})} {
-		cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	logger.InfoContext(ctx, "required executables are present")
+
+	for _, check := range []struct {
+		name    string
+		command []string
+	}{
+		{name: "Node.js", command: []string{executables.Node.String(), "--version"}},
+		{name: "Qwen", command: []string{executables.Node.String(), qwenEntryPoint.String(), "--version"}},
+	} {
+		cmd := exec.CommandContext(ctx, check.command[0], check.command[1:]...)
 		cmd.Stdout, cmd.Stderr = output, output
 		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("check %s version: %w", command[0], err)
+			return fmt.Errorf("check %s version: %w", check.name, err)
 		}
+		logger.InfoContext(ctx, "version command succeeded", "tool", check.name)
 	}
-	if err := verifyEgress(ctx, probeTCP); err != nil {
+
+	if err := probeEgress(ctx, blockedProbeAddresses, publicProbeAddresses); err != nil {
 		return err
 	}
-	fmt.Fprintln(output, "PASS: denied destination rejected; public TCP works.")
-	fmt.Fprintln(output, "PASS: host canary hidden; /usr read-only; writable project/cache/private Qwen state; no capabilities or further user namespaces.")
+	logger.InfoContext(ctx, "egress probe passed for blocked destinations and public TCP")
 	return nil
 }
 
-func verifyCapabilities(status io.Reader) error {
+// verifyCapabilities requires all five capability masks in /proc/self/status to be present and zero.
+func verifyCapabilities() error {
+	status, err := os.Open("/proc/self/status")
+	if err != nil {
+		return fmt.Errorf("Open(/proc/self/status): %w", err)
+	}
+	defer status.Close()
+
 	seen := make(map[capabilityKind]capabilityMask, len(checkedCapabilities))
 	scanner := bufio.NewScanner(status)
 	for scanner.Scan() {
@@ -115,30 +142,21 @@ func verifyCapabilities(status io.Reader) error {
 	return nil
 }
 
-func verifyNoUserNamespaces(ctx context.Context) error {
-	// Probe in a child created in a new user namespace, rather than changing
-	// namespaces on a thread owned by Go's multithreaded runtime.
-	// unshare(CLONE_NEWUSER) requires a single-threaded process, so testing it
-	// directly could fail because of Go's runtime instead of sandbox restrictions.
+// probeNSCreation starts a probe in new user and network namespaces with a single UID and GID mapping.
+func probeNSCreation(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "/usr/bin/true")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:                 unix.CLONE_NEWUSER,
+		Cloneflags:                 unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
 		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
 		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
 		GidMappingsEnableSetgroups: false,
 	}
-	err := cmd.Run()
-	if err == nil {
-		return errors.New("FAIL: workload can create further user namespaces")
-	}
-	if !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.ENOSPC) && !errors.Is(err, unix.EUSERS) {
-		return fmt.Errorf("test user namespace restriction: %w", err)
-	}
-	return nil
+	return cmd.Run()
 }
 
-func verifyWritableDirectory(path string) error {
-	file, err := os.CreateTemp(path, ".qwen-health-check-*")
+// probeWritableDirectory probes write access with a temporary file.
+func probeWritableDirectory(path utils.AbsPath) error {
+	file, err := os.CreateTemp(path.String(), ".qwen-box-probe-*")
 	if err != nil {
 		return fmt.Errorf("check writable directory %s: %w", path, err)
 	}
@@ -146,14 +164,17 @@ func verifyWritableDirectory(path string) error {
 	return file.Close()
 }
 
-type tcpProbe func(context.Context, netip.AddrPort) error
+var blockedProbeAddresses = []netip.AddrPort{
+	netip.MustParseAddrPort("198.18.0.1:9"),
+	netip.MustParseAddrPort("[2001:db8::1]:9"),
+}
 
-var deniedProbeAddress = netip.MustParseAddrPort("198.18.0.1:9")
-var deniedIPv6ProbeAddress = netip.MustParseAddrPort("[2001:db8::1]:9")
-var publicIPv6ProbeAddress = netip.MustParseAddrPort("[2606:4700:4700::1111]:443")
+var publicProbeAddresses = []netip.AddrPort{
+	netip.MustParseAddrPort("1.1.1.1:443"),
+	netip.MustParseAddrPort("[2606:4700:4700::1111]:443"),
+}
 
-var publicProbeAddress = netip.MustParseAddrPort("1.1.1.1:443")
-
+// probeTCP checks that a TCP connection can be established and closes it immediately.
 func probeTCP(ctx context.Context, address netip.AddrPort) error {
 	dialer := net.Dialer{Timeout: 8 * time.Second}
 	connection, err := dialer.DialContext(ctx, "tcp", address.String())
@@ -163,9 +184,10 @@ func probeTCP(ctx context.Context, address netip.AddrPort) error {
 	return connection.Close()
 }
 
-func verifyEgress(ctx context.Context, probe tcpProbe) error {
-	for _, address := range []netip.AddrPort{deniedProbeAddress, deniedIPv6ProbeAddress} {
-		err := probe(ctx, address)
+// probeEgress expects every blocked destination to be rejected and at least one allowed destination to be reachable.
+func probeEgress(ctx context.Context, blocked, allowed []netip.AddrPort) error {
+	for _, address := range blocked {
+		err := probeTCP(ctx, address)
 		if err == nil {
 			return fmt.Errorf("FAIL: blocked destination %s was reachable", address)
 		}
@@ -176,12 +198,12 @@ func verifyEgress(ctx context.Context, probe tcpProbe) error {
 	var failures []error
 	// A host may have only one working address family. Accept public connectivity
 	// over either, while checking destination restrictions for both above.
-	for _, address := range []netip.AddrPort{publicProbeAddress, publicIPv6ProbeAddress} {
-		if err := probe(ctx, address); err != nil {
+	for _, address := range allowed {
+		if err := probeTCP(ctx, address); err != nil {
 			failures = append(failures, fmt.Errorf("probeTCP(%s): %w", address, err))
 		} else {
 			return nil
 		}
 	}
-	return fmt.Errorf("FAIL: public TCP: %w", errors.Join(failures...))
+	return fmt.Errorf("FAIL: allowed TCP: %w", errors.Join(failures...))
 }

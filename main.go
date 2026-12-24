@@ -8,13 +8,18 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 
+	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
+	"github.com/pompon0/pompon0-qwen/utils/tcp"
 	"github.com/spf13/pflag"
 )
 
@@ -31,13 +36,23 @@ func main() {
 	// processes, including Qwen, inherit this mask; existing files are unchanged.
 	syscall.Umask(0o077)
 
+	ctx := context.Background()
+	if len(os.Args) > 1 && Mode(os.Args[1]) == ModeContainerInit {
+		status, err := runContainerInit(ctx, os.Args[2:])
+		if err != nil {
+			slog.Error("container init failed", slog.Any("error", err))
+			os.Exit(1)
+		}
+		os.Exit(status)
+	}
+
 	signals := make(chan os.Signal, 1)
 	// Handle SIGTERM so cancellation can stop and reap children, join scoped
 	// tasks, and remove temporary files before exiting. Linux does not normally
-	// kill children when a parent exits. Podman's container also needs explicit
+	// kill children when a parent exits. The container also needs explicit
 	// removal if its attached CLI exits before the workload does.
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	err := scope.Run(context.Background(), func(ctx context.Context, s scope.Scope) error {
+	err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
 		s.SpawnBg(func() error {
 			sig, err := utils.Recv(ctx, signals)
 			if err != nil {
@@ -53,9 +68,24 @@ func main() {
 		case ModeQwen, ModeHealthCheck:
 			return runSandbox(ctx, args)
 		case ModeHealthCheckProbe:
-			return runHealthCheck(ctx, args.Version, args.Arguments[0], os.Stdout)
-		case ModeFirewallSetup:
-			return installFirewall(os.Stdin)
+			ctx := withLogger(ctx, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})))
+			// The host canary should be absent inside the container.
+			canary := args.Arguments[0]
+			if !filepath.IsAbs(canary) {
+				return fmt.Errorf("host canary path %q must be absolute", canary)
+			}
+			return runHealthCheck(ctx, utils.AbsPath(canary), tools.QwenInstallPath.Join(args.Arguments[1]), os.Stdout)
+		case ModeNetworkSetup:
+			file := os.NewFile(3, "sandbox setup")
+			if file == nil {
+				return errors.New("missing sandbox setup descriptor")
+			}
+			plan, err := readSandboxLaunch(file)
+			_ = file.Close()
+			if err != nil {
+				return err
+			}
+			return runNetworkSetup(ctx, plan)
 		case ModeHelp:
 			return printHelp(os.Stdout, args.Arguments)
 		default:
@@ -80,16 +110,75 @@ const (
 	// The probe runs inside the sandbox and bypasses host configuration discovery.
 	// It must never load project code, Qwen configuration, or hooks.
 	ModeHealthCheckProbe Mode = "internal-health-check-probe"
-	ModeFirewallSetup    Mode = "internal-firewall-setup"
+	ModeNetworkSetup     Mode = "internal-network-setup"
+	ModeContainerInit    Mode = "internal-container-init"
 )
+
+// Localnet lists explicitly allowed TCP/UDP host:port destinations.
+// Qwen settings cannot add entries.
+type Localnet []tcp.HostPort
+
+// Set parses the endpoints passed to --localnet.
+func (localnet *Localnet) Set(value string) error {
+	var res Localnet
+	if value != "" {
+		for entry := range strings.SplitSeq(value, ",") {
+			hp, err := tcp.ParseHostPort(strings.TrimSpace(entry))
+			if err != nil {
+				return fmt.Errorf("parse localnet endpoint %q: %w", entry, err)
+			}
+			res = append(res, hp)
+		}
+	}
+	*localnet = res
+	return nil
+}
+
+func (localnet Localnet) String() string {
+	entries := make([]string, len(localnet))
+	for i, hp := range localnet {
+		entries[i] = hp.String()
+	}
+	return strings.Join(entries, ",")
+}
+
+func (Localnet) Type() string { return "host:port,..." }
+
+func dedupFunc[T comparable](s []T, cmp func(a, b T) int) []T {
+	s = slices.Clone(s)
+	slices.SortFunc(s, cmp)
+	return slices.Compact(s)
+}
+
+// Resolve returns the firewall exceptions and the corresponding hosts file entries.
+func (localnet Localnet) Resolve(ctx context.Context) ([]netip.AddrPort, map[tcp.Host][]netip.Addr, error) {
+	var whitelist []netip.AddrPort
+	dns := map[tcp.Host][]netip.Addr{}
+	for _, hp := range localnet {
+		addrPorts, err := hp.Resolve(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("Resolve(%s): %w", hp, err)
+		}
+		whitelist = append(whitelist, addrPorts...)
+		for _, addrPort := range addrPorts {
+			dns[hp.Hostname] = append(dns[hp.Hostname], addrPort.Addr())
+		}
+	}
+	whitelist = dedupFunc(whitelist, netip.AddrPort.Compare)
+	for h, addrs := range dns {
+		dns[h] = dedupFunc(addrs, netip.Addr.Compare)
+	}
+	return whitelist, dns, nil
+}
 
 type Args struct {
 	Mode      Mode
-	Version   QwenVersion
+	Version   tools.NPMVersion
 	Localnet  Localnet
 	Arguments []string
 }
 
+// parseArgs separates launcher options from the opaque Qwen arguments after --.
 func parseArgs(arguments []string) (Args, error) {
 	result := Args{Mode: ModeQwen, Version: "latest"}
 	flags := pflag.NewFlagSet("qwen-box", pflag.ContinueOnError)
@@ -115,7 +204,7 @@ func parseArgs(arguments []string) (Args, error) {
 	}
 
 	switch result.Mode {
-	case ModeQwen, ModeHealthCheck, ModeHealthCheckProbe, ModeFirewallSetup, ModeHelp:
+	case ModeQwen, ModeHealthCheck, ModeHealthCheckProbe, ModeNetworkSetup, ModeHelp:
 	default:
 		return Args{}, fmt.Errorf("unknown launcher command %q", result.Mode)
 	}
@@ -140,13 +229,16 @@ func parseArgs(arguments []string) (Args, error) {
 		if len(positionals) != 0 {
 			return Args{}, fmt.Errorf("health-check accepts no positional arguments")
 		}
-	case ModeFirewallSetup:
+	case ModeNetworkSetup:
 		if len(positionals) != 0 {
 			return Args{}, fmt.Errorf("%s accepts no positional arguments", result.Mode)
 		}
 	case ModeHealthCheckProbe:
-		if len(positionals) != 1 {
-			return Args{}, fmt.Errorf("%s requires HOST_CANARY", result.Mode)
+		if len(positionals) != 2 {
+			return Args{}, fmt.Errorf("%s requires HOST_CANARY and QWEN_ENTRY_POINT", result.Mode)
+		}
+		if !filepath.IsLocal(positionals[1]) {
+			return Args{}, fmt.Errorf("Qwen entry point %q must be relative to the installation directory", positionals[1])
 		}
 	case ModeHelp:
 		if len(positionals) > 1 {
@@ -164,6 +256,7 @@ func parseArgs(arguments []string) (Args, error) {
 	return result, nil
 }
 
+// printHelp writes general usage or help for the requested command.
 func printHelp(output io.Writer, arguments []string) error {
 	text := `Run Qwen Code in a rootless Linux sandbox from a Git repository.
 
@@ -184,11 +277,11 @@ Options:
 
 Use qwen-box help [command] for launcher command help.
 Arguments after -- are forwarded to Qwen Code unchanged, including -h/--help.
-DNS uses the host resolver through pasta's DNS forwarder.
+The host resolves endpoint names before startup and writes them to sandbox /etc/hosts.
 Other local network exceptions require --localnet; Qwen settings and arguments cannot grant them.
 
-Requires Podman, Node.js, and npm.
-npm installs and caches the selected Qwen version at runtime inside the sandbox.
+Requires crun, pasta, the containers-common seccomp profile, Node.js, and npm.
+npm prepares the selected Qwen version on the host before the sandbox starts.
 Launcher runs share writable Qwen state and caches, separately from manual runs.
 Selected host ~/.qwen configuration entries are mounted read-only.
 Configuration and packaging: https://github.com/pompon0/pompon0-qwen#readme
@@ -210,7 +303,7 @@ Verify Node.js and installation/execution of the selected Qwen version.
 Use -h or --help after health-check to show this help.
 `
 		case ModeHealthCheckProbe:
-			text = "Usage: qwen-box internal-health-check-probe HOST_CANARY\n"
+			text = "Usage: qwen-box internal-health-check-probe HOST_CANARY QWEN_ENTRY_POINT\n"
 		}
 	}
 	if _, err := fmt.Fprint(output, text); err != nil {

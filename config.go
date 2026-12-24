@@ -5,29 +5,24 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
-	"path/filepath"
-	"strings"
+
+	"github.com/pompon0/pompon0-qwen/tools"
+	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/tcp"
 )
 
 // Config holds host paths and tools used to build sandbox mounts and environment.
 type Config struct {
-	Localnet         []netip.AddrPort // Explicit TCP/UDP exceptions to fixed non-public blocks, resolved at startup.
-	Project          string           // Repository mounted at the same absolute path; root .git is read-only.
-	WorkingDirectory string           // Host working directory, a subdirectory of Project.
-	// Home is the resolved host home directory; it is not mounted as a whole.
-	// Derived paths and settings:
-	//   - Home/.local/state/qwen-box -> Home/.qwen [rw]: qwen state shared across qwen-box instances.
-	//   - Home/.cache/qwen-box -> Home/.cache [rw]: cache shared across qwen-box instances (GO and NPM caches are also there)
-	//   - Home/.qwen/<configs> -> Home/.qwen/<configs> [ro]: qwen configuration
-	//   - Home/.qwen/<creds> -> Home/.qwen/<creds> [copy]: qwen initial oauth credentials
-	//   - HOME and the generated passwd entry: the same resolved home path.
-	Home  string
-	Tools Tools // Host executables used to create and supervise the sandbox.
+	Localnet         []netip.AddrPort          // Explicit TCP/UDP exceptions to fixed non-public blocks, resolved at startup.
+	Hosts            map[tcp.Host][]netip.Addr // Resolved endpoints for the sandbox hosts file.
+	Project          utils.AbsPath             // Repository mounted at the same absolute path; root .git is read-only.
+	WorkingDirectory utils.AbsPath             // Host working directory, a subdirectory of Project.
+	// Home is the resolved host home path and the sandbox's HOME.
+	Home  utils.AbsPath
+	Tools tools.Tools // Host executables used to create and supervise the sandbox.
 }
 
-func (c Config) stateDir() string { return filepath.Join(c.Home, ".local/state/qwen-box") }
-
-func (c Config) cacheDir() string { return filepath.Join(c.Home, ".cache/qwen-box") }
+func (c Config) sandboxHome() utils.AbsPath { return c.Home.Join(".cache/qwen-box") }
 
 // discoverConfig resolves explicit localnet entries and builds sandbox configuration from the host working
 // directory and environment. It rejects root users and resolves symlinks in the
@@ -36,115 +31,67 @@ func (c Config) cacheDir() string { return filepath.Join(c.Home, ".cache/qwen-bo
 // or other invalid .git marker causes an error. The sandbox working directory
 // uses the same resolved absolute path as the host working directory.
 //
-// It requires executable podman, node, and npm files in /usr/bin, then
-// creates shared persistent state at ~/.local/state/qwen-box for all
-// launcher executions, regardless of repository. It resolves the state
-// path's symlinks and rejects state inside the repository. Home is the resolved
-// host home; selected .qwen configuration files are shared read-only over a
-// writable launcher-owned .qwen directory backed by Home/.local/state/qwen-box, shared
-// across all repositories. Credentials are seeded once from the host and refreshed only
-// in that launcher state. The writable cache at ~/.cache/qwen-box is
-// mounted as ~/.cache and shared across launcher runs, separately from ordinary
-// host caches. New directories use
-// mode 0700; existing permissions are unchanged. Directories may remain after
-// a later error. Per-launch skeletons are created separately by runSandbox.
+// It requires crun, pasta, node, and npm in /usr/bin and the
+// distribution seccomp profile.
 //
 // The sandbox environment uses fixed defaults, inherits TERM (default
 // xterm-256color), and forwards only OPENAI_BASE_URL,
 // OPENAI_API_KEY, and OPENAI_MODEL from the remaining host environment, including
-// explicitly empty values. Callers must discard the configuration on error.
-func discoverConfig(ctx context.Context, localnet Localnet) (Config, error) {
+// explicitly empty values.
+func discoverConfig(ctx context.Context, localnet Localnet) (*Config, error) {
 	var c Config
 	if os.Geteuid() == 0 {
-		return c, fmt.Errorf("run as your ordinary host user, without sudo")
+		return nil, fmt.Errorf("run as your ordinary host user, without sudo")
 	}
-	cwd, err := os.Getwd()
+	cwd, err := utils.Getwd()
 	if err != nil {
-		return c, err
+		return nil, err
 	}
-	cwd, err = filepath.EvalSymlinks(cwd)
+	home, err := utils.UserHomeDir()
 	if err != nil {
-		return c, err
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return c, err
-	}
-	home, err = filepath.EvalSymlinks(home)
-	if err != nil {
-		return c, err
+		return nil, err
 	}
 	c.Project, err = findProjectRoot(cwd)
 	if err != nil {
-		return c, err
+		return nil, err
 	}
 	c.WorkingDirectory = cwd
-	c.Tools, err = discoverTools()
+	c.Tools, err = tools.Discover()
 	if err != nil {
-		return c, err
+		return nil, err
 	}
-	c.Localnet, err = localnet.Resolve(ctx)
+	c.Localnet, c.Hosts, err = localnet.Resolve(ctx)
 	if err != nil {
-		return c, err
+		return nil, err
 	}
-	// Share Qwen runtime state across launcher executions and repositories.
 	c.Home = home
-	if err := os.MkdirAll(c.stateDir(), 0o700); err != nil {
-		return c, err
-	}
-	state, err := filepath.EvalSymlinks(c.stateDir())
-	if err != nil {
-		return c, err
-	}
-	if inside(state, c.Project) {
-		return c, fmt.Errorf("sandbox state must be outside the project")
-	}
-	if err := os.MkdirAll(filepath.Join(c.cacheDir(), "npm"), 0o700); err != nil {
-		return c, fmt.Errorf("MkdirAll(cache): %w", err)
-	}
-	return c, nil
+	return &c, nil
 }
 
-func discoverTools() (Tools, error) {
-	// Our Arch dependencies install these executables at package-owned /usr/bin
-	// paths, preserved inside the sandbox by the read-only /usr mount.
-	t := Tools{
-		Podman: "/usr/bin/podman",
-		Node:   "/usr/bin/node",
-		NPM:    "/usr/bin/npm",
-	}
-	for _, path := range []string{t.Podman, t.Node, t.NPM} {
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			return Tools{}, fmt.Errorf("missing executable %s; see help", path)
-		}
-	}
-	return t, nil
-}
-
-func inside(path, parent string) bool {
-	relative, err := filepath.Rel(parent, path)
-	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator))
-}
-
-func findProjectRoot(cwd string) (string, error) {
-	for candidate := cwd; candidate != filepath.Dir(candidate); candidate = filepath.Dir(candidate) {
-		marker := filepath.Join(candidate, ".git")
-		info, err := os.Lstat(marker)
-		if os.IsNotExist(err) {
-			continue
-		}
+// findProjectRoot finds the nearest ancestor with a valid Git marker below the filesystem root.
+func findProjectRoot(cwd utils.AbsPath) (utils.AbsPath, error) {
+	p := cwd
+	for {
+		pGit := p.Join(".git")
+		info, err := pGit.Lstat()
 		if err != nil {
-			return "", fmt.Errorf("inspect Git marker: %w", err)
+			if os.IsNotExist(err) {
+				pDir, ok := p.Dir()
+				if !ok {
+					return "", fmt.Errorf(".git not found among ancestors of %q", cwd)
+				}
+				p = pDir
+				continue
+			}
+			return "", fmt.Errorf("Lstat(%q): %w", pGit, err)
 		}
 		// Git uses a directory for ordinary repositories and a regular file
 		// for linked worktrees and submodules. Never follow a marker symlink.
 		if !info.IsDir() && !info.Mode().IsRegular() {
-			return "", fmt.Errorf("refusing invalid Git marker %s: it must be a directory or regular file, not a symlink", marker)
+			return "", fmt.Errorf("invalid marker %q", pGit)
 		}
-		return candidate, nil
+		return p, nil
 	}
-	return "", fmt.Errorf("refusing to expose %s: no .git directory or file in this directory or an eligible parent; run inside a Git repository; / cannot be a project root", cwd)
 }
 
 // Environment derives the sandbox environment from Home and allowlisted host variables.
@@ -153,17 +100,14 @@ func (c Config) Environment() map[string]string {
 	if !ok {
 		term = "xterm-256color"
 	}
-	cache := filepath.Join(c.Home, ".cache")
 	env := map[string]string{
-		"HOME":             c.Home,
-		"USER":             "qwen",
-		"LOGNAME":          "qwen",
-		"PATH":             "/usr/bin",
-		"LANG":             "C.UTF-8",
-		"TERM":             term,
-		"TMPDIR":           "/tmp",
-		"NPM_CONFIG_CACHE": filepath.Join(cache, "npm"),
-		"GOPATH":           filepath.Join(cache, "go"),
+		"HOME":    c.Home.String(),
+		"USER":    "qwen",
+		"LOGNAME": "qwen",
+		"PATH":    "/usr/bin",
+		"LANG":    "C.UTF-8",
+		"TERM":    term,
+		"TMPDIR":  "/tmp",
 	}
 	for _, name := range []string{"OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"} {
 		if value, ok := os.LookupEnv(name); ok {

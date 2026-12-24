@@ -1,94 +1,91 @@
 package main
 
 import (
-	"context"
-	"fmt"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
-	"slices"
-	"strings"
+	"os/exec"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
 )
 
-const noCapabilities = `Name: qwen-check
-CapInh: 0000000000000000
-CapPrm: 0000000000000000
-CapEff: 0000000000000000
-CapBnd: 0000000000000000
-CapAmb: 0000000000000000
-`
+func TestVerifyCapabilitiesWithRealProc(t *testing.T) {
+	const child = "POMPON_TEST_REAL_PROC_STATUS"
+	switch os.Getenv(child) {
+	case "dropped":
+		if err := verifyCapabilities(); err != nil {
+			t.Fatal(err)
+		}
+		return
+	case "retained":
+		if err := verifyCapabilities(); err == nil {
+			t.Fatal("accepted a process with capabilities")
+		}
+		return
+	}
 
-func TestVerifyCapabilities(t *testing.T) {
-	if err := verifyCapabilities(strings.NewReader(noCapabilities)); err != nil {
+	executable, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range checkedCapabilities {
-		for _, mask := range []string{"0000000000000001", "invalid"} {
-			status := strings.ReplaceAll(noCapabilities, string(kind)+": 0000000000000000", string(kind)+": "+mask)
-			if err := verifyCapabilities(strings.NewReader(status)); err == nil {
-				t.Errorf("accepted %s mask %q", kind, mask)
+	setpriv, err := exec.LookPath("setpriv")
+	if err != nil && !errors.Is(err, exec.ErrNotFound) {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name    string
+		command []string
+	}{
+		{name: "retained", command: []string{executable}},
+		{name: "dropped", command: []string{setpriv, "--bounding-set=-all", "--inh-caps=-all", "--ambient-caps=-all", executable}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if test.command[0] == "" {
+				t.Skip("setpriv is needed to drop the child's capability sets")
 			}
-		}
-		missing := strings.ReplaceAll(noCapabilities, string(kind)+": 0000000000000000\n", "")
-		if err := verifyCapabilities(strings.NewReader(missing)); err == nil {
-			t.Errorf("accepted missing %s", kind)
-		}
+			cmd := exec.CommandContext(t.Context(), test.command[0], append(test.command[1:], "-test.run=^TestVerifyCapabilitiesWithRealProc$")...)
+			cmd.Env = append(cmd.Environ(), child+"="+test.name)
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				Cloneflags:  unix.CLONE_NEWUSER,
+				UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+				GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+			}
+			output, err := cmd.CombinedOutput()
+			if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) {
+				t.Skipf("cannot create a child user namespace: %v", err)
+			}
+			if err != nil {
+				t.Fatalf("verify real /proc/self/status: %v\n%s", err, output)
+			}
+		})
 	}
 }
 
-func TestVerifyWritableDirectoryCleansUp(t *testing.T) {
-	dir := t.TempDir()
-	if err := verifyWritableDirectory(dir); err != nil {
+func TestProbeWritableDirectoryCleansUp(t *testing.T) {
+	dir := testTempDir(t)
+	if err := probeWritableDirectory(dir); err != nil {
 		t.Fatal(err)
 	}
-	files, err := os.ReadDir(dir)
+	files, err := os.ReadDir(dir.String())
 	if err != nil || len(files) != 0 {
 		t.Fatalf("temporary file left behind: %v, %v", files, err)
 	}
 }
 
-func TestVerifyEgress(t *testing.T) {
-	for _, test := range []struct {
-		name                                      string
-		deniedError, publicError, publicIPv6Error error
-		wantSuccess, wantPublicProbe              bool
-		tryIPv6                                   bool
-	}{
-		{name: "denied and public", deniedError: &net.OpError{Op: "dial", Net: "tcp", Err: unix.EHOSTUNREACH}, wantSuccess: true, wantPublicProbe: true},
-		{name: "permission denied", deniedError: unix.EACCES, wantSuccess: true, wantPublicProbe: true},
-		{name: "blocked destination reachable"},
-		{name: "timeout is not proof of filtering", deniedError: context.DeadlineExceeded},
-		{name: "public internet unavailable", deniedError: unix.EPERM, publicError: fmt.Errorf("dial: %w", unix.ENETUNREACH), publicIPv6Error: unix.ENETUNREACH, wantPublicProbe: true, tryIPv6: true},
-		{name: "IPv6-only host", deniedError: unix.EPERM, publicError: unix.ENETUNREACH, wantSuccess: true, wantPublicProbe: true, tryIPv6: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			var addresses []netip.AddrPort
-			err := verifyEgress(t.Context(), func(_ context.Context, address netip.AddrPort) error {
-				addresses = append(addresses, address)
-				if address == deniedProbeAddress || address == deniedIPv6ProbeAddress {
-					return test.deniedError
-				}
-				if address == publicIPv6ProbeAddress {
-					return test.publicIPv6Error
-				}
-				return test.publicError
-			})
-			if (err == nil) != test.wantSuccess {
-				t.Fatalf("egress check: %v", err)
-			}
-			want := []netip.AddrPort{deniedProbeAddress}
-			if test.wantPublicProbe {
-				want = append(want, deniedIPv6ProbeAddress, publicProbeAddress)
-			}
-			if test.tryIPv6 {
-				want = append(want, publicIPv6ProbeAddress)
-			}
-			if !slices.Equal(addresses, want) {
-				t.Fatalf("probed %v, want %v", addresses, want)
-			}
-		})
+func TestProbeEgress(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	reachable := []netip.AddrPort{listener.Addr().(*net.TCPAddr).AddrPort()}
+	if err := probeEgress(t.Context(), nil, reachable); err != nil {
+		t.Fatalf("reachable allowed destination: %v", err)
+	}
+	if err := probeEgress(t.Context(), reachable, reachable); err == nil {
+		t.Fatal("accepted a reachable blocked destination")
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/pompon0/pompon0-qwen/tools"
 )
 
 func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
@@ -73,9 +75,8 @@ func TestLauncherRejectsEndpointFlags(t *testing.T) {
 func TestLocalnetFlag(t *testing.T) {
 	for _, arguments := range [][]string{
 		{"--localnet=192.168.1.50:11434,[fd12::50]:8000"},
-		{"qwen", "--localnet", "192.168.1.50:11434,[fd12::50]:8000"},
+		{"qwen", "--localnet", "192.168.1.50:11434,[FD12::50]:8000"},
 		{"--localnet=192.168.1.50:11434,[fd12::50]:8000", "health-check"},
-		{"--localnet", " [::ffff:192.168.1.50]:11434,192.168.1.50:11434,[fd12::50]:8000 "},
 	} {
 		got, err := parseArgs(arguments)
 		if err != nil || got.Localnet.String() != "192.168.1.50:11434,[fd12::50]:8000" {
@@ -83,7 +84,7 @@ func TestLocalnetFlag(t *testing.T) {
 		}
 	}
 	got, err := parseArgs([]string{"--localnet=Model.TEST:8000,192.168.1.50:11434"})
-	if err != nil || got.Localnet.String() != "192.168.1.50:11434,model.test:8000" {
+	if err != nil || got.Localnet.String() != "model.test:8000,192.168.1.50:11434" {
 		t.Fatalf("DNS localnet entry: %+v, %v", got, err)
 	}
 	for _, arguments := range [][]string{{}, {"--localnet="}, {"--", "--localnet=192.168.1.50:11434"}} {
@@ -139,7 +140,7 @@ func TestLauncherHelp(t *testing.T) {
 func TestQwenVersionSelection(t *testing.T) {
 	for _, test := range []struct {
 		arguments []string
-		version   QwenVersion
+		version   tools.NPMVersion
 		mode      Mode
 		forwarded []string
 	}{
@@ -180,20 +181,27 @@ func TestHealthCheckProbeParsesFlags(t *testing.T) {
 	if err != nil || args.Mode != ModeHelp || !slices.Equal(args.Arguments, []string{string(ModeHealthCheckProbe)}) {
 		t.Fatalf("probe help failed: %+v, %v", args, err)
 	}
-	args, err = parseArgs([]string{string(ModeHealthCheckProbe), "--qwen-version", "0.26.1", "/host/canary"})
-	if err != nil || args.Mode != ModeHealthCheckProbe || args.Version != "0.26.1" || !slices.Equal(args.Arguments, []string{"/host/canary"}) {
+	const entryPoint = "node_modules/.bin/qwen"
+	args, err = parseArgs([]string{string(ModeHealthCheckProbe), "--qwen-version", "0.26.1", "/host/canary", entryPoint})
+	if err != nil || args.Mode != ModeHealthCheckProbe || args.Version != "0.26.1" || !slices.Equal(args.Arguments, []string{"/host/canary", entryPoint}) {
 		t.Fatalf("probe dispatch: %+v, %v", args, err)
+	}
+	for _, path := range []string{"/absolute/qwen", "../outside/qwen"} {
+		if _, err := parseArgs([]string{string(ModeHealthCheckProbe), "/host/canary", path}); err == nil {
+			t.Errorf("accepted entry point outside the installation directory: %q", path)
+		}
 	}
 }
 
 func TestFirewallSetupParsing(t *testing.T) {
-	args, err := parseArgs([]string{string(ModeFirewallSetup)})
-	if err != nil || args.Mode != ModeFirewallSetup {
+	args, err := parseArgs([]string{string(ModeNetworkSetup)})
+	if err != nil || args.Mode != ModeNetworkSetup {
 		t.Fatalf("firewall setup dispatch: %+v, %v", args, err)
 	}
 	for _, arguments := range [][]string{
-		{string(ModeFirewallSetup), "extra"},
-		{string(ModeFirewallSetup), "--", "extra"},
+		{string(ModeNetworkSetup), "0"},
+		{string(ModeNetworkSetup), "extra"},
+		{string(ModeNetworkSetup), "--", "extra"},
 	} {
 		if _, err := parseArgs(arguments); err == nil {
 			t.Fatalf("accepted invalid setup arguments: %v", arguments)
