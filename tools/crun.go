@@ -29,7 +29,6 @@ const (
 // Crun runs a local OCI bundle as namespace root.
 type Crun struct {
 	Executable utils.AbsPath
-	User       ContainerUser
 }
 
 // ContainerUser is the caller's UID and GID as seen by the workload.
@@ -51,9 +50,10 @@ type Mount struct {
 	Writable bool
 }
 
-// ContainerConfig describes the filesystem and environment of a qwen-box container.
+// ContainerConfig describes the workload user, filesystem, and environment.
 type ContainerConfig struct {
 	Name             ContainerName
+	User             ContainerUser
 	RootFS           utils.AbsPath
 	WorkingDirectory utils.AbsPath
 	Environment      map[string]string
@@ -75,7 +75,7 @@ func (c Crun) Run(ctx context.Context, config ContainerConfig, cmd []string, std
 		_, stdoutErr := unix.IoctlGetTermios(int(streams.Stdout.Fd()), unix.TCGETS)
 		terminal = stdinErr == nil && stdoutErr == nil
 	}
-	spec, err := config.spec(c.User, cmd, terminal)
+	spec, err := config.spec(cmd, terminal)
 	if err != nil {
 		return err
 	}
@@ -155,8 +155,8 @@ func (c Crun) remove(ctx context.Context, directory utils.AbsPath, name Containe
 }
 
 // spec builds the OCI configuration for the generated root filesystem.
-func (config ContainerConfig) spec(user ContainerUser, cmd []string, terminal bool) (specs.Spec, error) {
-	uid, gid := uint32(user.UID), uint32(user.GID)
+func (config ContainerConfig) spec(cmd []string, terminal bool) (specs.Spec, error) {
+	uid, gid := uint32(config.User.UID), uint32(config.User.GID)
 	process := &specs.Process{
 		Terminal:        terminal,
 		User:            specs.User{UID: uid, GID: gid, Umask: new(uint32(0o077))},

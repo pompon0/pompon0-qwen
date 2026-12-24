@@ -36,8 +36,9 @@ func main() {
 	// processes, including Qwen, inherit this mask; existing files are unchanged.
 	syscall.Umask(0o077)
 
+	ctx := context.Background()
 	if len(os.Args) > 1 && Mode(os.Args[1]) == ModeContainerInit {
-		status, err := runContainerInit(os.Args[2:])
+		status, err := runContainerInit(ctx, os.Args[2:])
 		if err != nil {
 			slog.Error("container init failed", slog.Any("error", err))
 			os.Exit(1)
@@ -51,7 +52,7 @@ func main() {
 	// kill children when a parent exits. The container also needs explicit
 	// removal if its attached CLI exits before the workload does.
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	err := scope.Run(context.Background(), func(ctx context.Context, s scope.Scope) error {
+	err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
 		s.SpawnBg(func() error {
 			sig, err := utils.Recv(ctx, signals)
 			if err != nil {

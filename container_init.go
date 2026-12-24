@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -22,7 +21,7 @@ func containerInitCommand(workload []string) []string {
 }
 
 // runContainerInit forwards signals, reaps orphaned children, and returns the workload's exit status.
-func runContainerInit(workload []string) (int, error) {
+func runContainerInit(ctx context.Context, workload []string) (int, error) {
 	if os.Getpid() != 1 {
 		return 0, fmt.Errorf("%s requires PID 1", ModeContainerInit)
 	}
@@ -38,7 +37,7 @@ func runContainerInit(workload []string) (int, error) {
 		syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH, syscall.SIGTSTP, syscall.SIGCONT)
 	defer signal.Stop(signals)
 
-	cmd := exec.Command(workload[0], workload[1:]...)
+	cmd := exec.CommandContext(ctx, workload[0], workload[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	// Give the child terminal input and terminal-generated signals when init
@@ -53,7 +52,7 @@ func runContainerInit(workload []string) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("Start(workload): %w", err)
 	}
-	return scope.Run1(context.Background(), func(ctx context.Context, s scope.Scope) (int, error) {
+	return scope.Run1(ctx, func(ctx context.Context, s scope.Scope) (int, error) {
 		s.SpawnBg(func() error {
 			defer reaper.Default.Unsubscribe(exits)
 			for {
@@ -61,8 +60,7 @@ func runContainerInit(workload []string) (int, error) {
 					return utils.IgnoreCancel(err)
 				}
 				if err := reaper.Reap(); err != nil {
-					s.Cancel(fmt.Errorf("Reap(workload children): %w", err))
-					return nil
+					return fmt.Errorf("Reap(workload children): %w", err)
 				}
 			}
 		})
@@ -73,7 +71,7 @@ func runContainerInit(workload []string) (int, error) {
 					return utils.IgnoreCancel(err)
 				}
 				if err := cmd.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
-					slog.Warn("could not forward signal to workload", "signal", sig, "error", err)
+					return fmt.Errorf("Signal(workload, %s): %w", sig, err)
 				}
 			}
 		})
@@ -81,6 +79,9 @@ func runContainerInit(workload []string) (int, error) {
 		// while the signal task handles SIGCHLD for all children.
 		status, err := reaper.Default.Wait(cmd, exits)
 		if err != nil {
+			if ctx.Err() != nil {
+				return 0, ctx.Err()
+			}
 			return 0, fmt.Errorf("Wait(workload): %w", err)
 		}
 		return status, nil

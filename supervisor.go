@@ -69,14 +69,14 @@ func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstall
 	mounts[sandboxLauncherPath] = tools.Mount{Source: launcher}
 	container := tools.ContainerConfig{
 		Name:             name,
+		User:             tools.ContainerUser{UID: os.Getuid(), GID: os.Getgid()},
 		RootFS:           runDir.Join("rootfs"),
 		WorkingDirectory: config.WorkingDirectory,
 		Environment:      config.Environment(),
 		Mounts:           mounts,
 	}
 	plan := sandboxLaunch{
-		Crun: tools.Crun{Executable: config.Tools.Crun,
-			User: tools.ContainerUser{UID: os.Getuid(), GID: os.Getgid()}},
+		Crun:            tools.Crun{Executable: config.Tools.Crun},
 		PastaExecutable: config.Tools.Pasta,
 		Container:       container,
 		Cmd:             containerInitCommand(cmd),
@@ -125,10 +125,11 @@ func (plan sandboxLaunch) start(ctx context.Context, launcher, runDir utils.AbsP
 	cmd.ExtraFiles = []*os.File{file}
 	// The management process needs namespace UID 0 for crun.
 	// crun maps it back to the caller's numeric identity for the workload.
+	user := plan.Container.User
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
-		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: plan.Crun.User.UID, Size: 1}},
-		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: plan.Crun.User.GID, Size: 1}},
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: user.UID, Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: user.GID, Size: 1}},
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }

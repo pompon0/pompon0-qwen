@@ -96,9 +96,10 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	crun := tools.Crun{Executable: runtime, User: tools.ContainerUser{UID: uid, GID: gid}}
+	crun := tools.Crun{Executable: runtime}
 	return crun, tools.ContainerConfig{
 		Name:             tools.ContainerName("qwen-crun-test-" + strings.ToLower(rand.Text())),
+		User:             tools.ContainerUser{UID: uid, GID: gid},
 		RootFS:           directory.Join("rootfs"),
 		WorkingDirectory: "/workspace",
 		Environment: map[string]string{
