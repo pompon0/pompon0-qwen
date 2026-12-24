@@ -24,9 +24,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// The launcher re-executes the test binary as the trusted network setup.
+	// The launcher re-executes the test binary for setup and container init.
 	// Use the production entry point before Go's test flag parser runs.
-	if len(os.Args) > 1 && os.Args[1] == string(ModeNetworkSetup) {
+	if len(os.Args) > 1 && (Mode(os.Args[1]) == ModeNetworkSetup || Mode(os.Args[1]) == ModeContainerInit) {
 		main()
 		return
 	}
@@ -35,9 +35,9 @@ func TestMain(m *testing.M) {
 
 const integrationModelHost tcp.Host = "model.sandbox.test"
 
-func TestPodmanIntegration(t *testing.T) {
-	if os.Getenv("POMPON_PODMAN_INTEGRATION") != "1" {
-		t.Skip("set POMPON_PODMAN_INTEGRATION=1 to test a live rootless Podman sandbox")
+func TestCrunIntegration(t *testing.T) {
+	if os.Getenv("POMPON_CRUN_INTEGRATION") != "1" {
+		t.Skip("set POMPON_CRUN_INTEGRATION=1 to test a live rootless crun sandbox")
 	}
 	for _, test := range []struct {
 		name, network string
@@ -67,7 +67,7 @@ func TestPodmanIntegration(t *testing.T) {
 			directory := testTempDir(t)
 			root := directory.Join("run")
 			installation := root.Join("qwen")
-			config := Config{Project: directory.Join("project"), Home: directory.Join("home"), WorkingDirectory: directory.Join("project/nested"), Tools: tools.Tools{Podman: "/usr/bin/podman", Pasta: "/usr/bin/pasta", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
+			config := Config{Project: directory.Join("project"), Home: directory.Join("home"), WorkingDirectory: directory.Join("project/nested"), Tools: tools.Tools{Crun: "/usr/bin/crun", Pasta: "/usr/bin/pasta", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
 			for _, path := range []utils.AbsPath{config.Project.Join(".git"), config.WorkingDirectory, config.Home.Join(".qwen"), config.Home.Join(".cache"), config.sandboxHome(), installation} {
 				if _, err := path.MkdirAll(0o700); err != nil {
 					t.Fatal(err)
@@ -86,7 +86,7 @@ func TestPodmanIntegration(t *testing.T) {
 			}
 			cmd := []string{
 				"/usr/bin/env",
-				"POMPON_PODMAN_PROBE=1",
+				"POMPON_CRUN_PROBE=1",
 				"POMPON_TEST_UID=" + strconv.Itoa(os.Getuid()),
 				"POMPON_TEST_GID=" + strconv.Itoa(os.Getgid()),
 				"POMPON_TEST_PROJECT=" + config.Project.String(),
@@ -94,7 +94,7 @@ func TestPodmanIntegration(t *testing.T) {
 				"POMPON_TEST_MODEL=" + modelAddress.String(),
 				"POMPON_TEST_DENIED=" + deniedAddress.String(),
 				"POMPON_TEST_CANARY=" + root.Join("host-canary").String(),
-				sandboxLauncherPath.String(), "-test.run=^TestPodmanProbe$", "-test.v",
+				sandboxLauncherPath.String(), "-test.run=^TestCrunProbe$", "-test.v",
 			}
 			invocation, err := parseArgs([]string{"--localnet=" + modelAddress.String(), "health-check"})
 			if err != nil {
@@ -185,8 +185,8 @@ func integrationAddresses(t *testing.T) []netip.Addr {
 	return slices.DeleteFunc([]netip.Addr{ipv4, ipv6}, func(address netip.Addr) bool { return !address.IsValid() })
 }
 
-func TestPodmanProbe(t *testing.T) {
-	if os.Getenv("POMPON_PODMAN_PROBE") != "1" {
+func TestCrunProbe(t *testing.T) {
+	if os.Getenv("POMPON_CRUN_PROBE") != "1" {
 		t.Skip("only executed inside the integration sandbox")
 	}
 	if strconv.Itoa(os.Getuid()) != os.Getenv("POMPON_TEST_UID") || strconv.Itoa(os.Getgid()) != os.Getenv("POMPON_TEST_GID") {

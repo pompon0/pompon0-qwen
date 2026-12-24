@@ -28,6 +28,7 @@ func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstall
 		config.Home:    {Source: config.sandboxHome(), Writable: true},
 		config.Project: {Source: config.Project, Writable: true},
 	}
+	mounts["/dev/net/tun"] = tools.Mount{Source: "/dev/net/tun", Writable: true}
 	mounts["/usr"] = tools.Mount{Source: "/usr"}
 	mounts[tools.QwenInstallPath] = tools.Mount{Source: qwenInstallation}
 	// Protect repository metadata within the otherwise writable project.
@@ -74,22 +75,22 @@ func runSandboxContainer(ctx context.Context, config Config, runDir, qwenInstall
 		Mounts:           mounts,
 	}
 	plan := sandboxLaunch{
-		Podman: tools.Podman{Executable: config.Tools.Podman,
-			User: tools.PodmanUser{UID: os.Getuid(), GID: os.Getgid()}},
-		Pasta:     tools.Pasta{Executable: config.Tools.Pasta},
-		Container: container,
-		Cmd:       cmd,
-		Firewall:  policy,
+		Crun: tools.Crun{Executable: config.Tools.Crun,
+			User: tools.ContainerUser{UID: os.Getuid(), GID: os.Getgid()}},
+		PastaExecutable: config.Tools.Pasta,
+		Container:       container,
+		Cmd:             containerInitCommand(cmd),
+		Firewall:        policy,
 	}
 	return plan.start(ctx, launcher, runDir)
 }
 
 type sandboxLaunch struct {
-	Podman    tools.Podman
-	Pasta     tools.Pasta
-	Container tools.ContainerConfig
-	Cmd       []string
-	Firewall  Firewall
+	Crun            tools.Crun
+	PastaExecutable utils.AbsPath
+	Container       tools.ContainerConfig
+	Cmd             []string
+	Firewall        Firewall
 }
 
 func readSandboxLaunch(input io.Reader) (sandboxLaunch, error) {
@@ -122,21 +123,21 @@ func (plan sandboxLaunch) start(ctx context.Context, launcher, runDir utils.AbsP
 
 	cmd := exec.CommandContext(ctx, launcher.String(), string(ModeNetworkSetup))
 	cmd.ExtraFiles = []*os.File{file}
-	// The management process needs namespace UID 0 for Podman and crun.
-	// Podman maps it back to the caller's numeric identity for the workload.
+	// The management process needs namespace UID 0 for crun.
+	// crun maps it back to the caller's numeric identity for the workload.
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS,
-		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: plan.Podman.User.UID, Size: 1}},
-		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: plan.Podman.User.GID, Size: 1}},
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: plan.Crun.User.UID, Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: plan.Crun.User.GID, Size: 1}},
 	}
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
-	// Leave time for the helper to reap Podman and run its cleanup command.
+	// Leave time for the helper to reap crun and run its cleanup command.
 	cmd.WaitDelay = 40 * time.Second
 	return workloadStatus(ctx, cmd.Run())
 }
 
-// runNetworkSetup creates and firewalls a new network namespace before running Podman.
+// runNetworkSetup creates and firewalls a new network namespace before running crun.
 func runNetworkSetup(ctx context.Context, plan sandboxLaunch) error {
 	if uid := os.Geteuid(); uid != 0 {
 		return fmt.Errorf("network setup requires effective UID 0 in the setup user namespace, got %d", uid)
@@ -147,7 +148,7 @@ func runNetworkSetup(ctx context.Context, plan sandboxLaunch) error {
 			runtime.UnlockOSThread()
 			return fmt.Errorf("Unshare(sandbox network namespace): %w", err)
 		}
-		// Keep this thread in the new network namespace. Podman inherits it,
+		// Keep this thread in the new network namespace. crun inherits it,
 		// and the Go runtime discards the thread when this goroutine exits.
 		if err := plan.Firewall.install(); err != nil {
 			return err
@@ -163,16 +164,16 @@ func runNetworkSetup(ctx context.Context, plan sandboxLaunch) error {
 		}
 		const proc utils.AbsPath = "/proc"
 		netns := proc.Join(fmt.Sprintf("%d/task/%d/ns/net", os.Getpid(), unix.Gettid()))
-		ready := make(chan struct{})
+		pasta := tools.NewPasta(plan.PastaExecutable, netns)
 		s.SpawnBg(func() error {
 			// This goroutine starts on a different thread with the host network.
-			return plan.Pasta.Run(ctx, netns, ready)
+			return pasta.Run(ctx)
 		})
-		if _, _, err := utils.RecvOrClosed(ctx, ready); err != nil {
+		if err := pasta.WaitForReady(ctx); err != nil {
 			return err
 		}
 		stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
-		return workloadStatus(ctx, plan.Podman.Run(ctx, plan.Container, plan.Cmd, stdio))
+		return workloadStatus(ctx, plan.Crun.Run(ctx, plan.Container, plan.Cmd, stdio))
 	})
 }
 

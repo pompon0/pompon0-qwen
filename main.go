@@ -36,10 +36,19 @@ func main() {
 	// processes, including Qwen, inherit this mask; existing files are unchanged.
 	syscall.Umask(0o077)
 
+	if len(os.Args) > 1 && Mode(os.Args[1]) == ModeContainerInit {
+		status, err := runContainerInit(os.Args[2:])
+		if err != nil {
+			slog.Error("container init failed", slog.Any("error", err))
+			os.Exit(1)
+		}
+		os.Exit(status)
+	}
+
 	signals := make(chan os.Signal, 1)
 	// Handle SIGTERM so cancellation can stop and reap children, join scoped
 	// tasks, and remove temporary files before exiting. Linux does not normally
-	// kill children when a parent exits. Podman's container also needs explicit
+	// kill children when a parent exits. The container also needs explicit
 	// removal if its attached CLI exits before the workload does.
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	err := scope.Run(context.Background(), func(ctx context.Context, s scope.Scope) error {
@@ -101,6 +110,7 @@ const (
 	// It must never load project code, Qwen configuration, or hooks.
 	ModeHealthCheckProbe Mode = "internal-health-check-probe"
 	ModeNetworkSetup     Mode = "internal-network-setup"
+	ModeContainerInit    Mode = "internal-container-init"
 )
 
 // Localnet lists explicitly allowed TCP/UDP host:port destinations.
@@ -269,7 +279,7 @@ Arguments after -- are forwarded to Qwen Code unchanged, including -h/--help.
 The host resolves endpoint names before startup and writes them to sandbox /etc/hosts.
 Other local network exceptions require --localnet; Qwen settings and arguments cannot grant them.
 
-Requires Podman, crun, Node.js, and npm.
+Requires crun, pasta, the containers-common seccomp profile, Node.js, and npm.
 npm prepares the selected Qwen version on the host before the sandbox starts.
 Launcher runs share writable Qwen state and caches, separately from manual runs.
 Selected host ~/.qwen configuration entries are mounted read-only.

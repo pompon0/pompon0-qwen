@@ -31,7 +31,8 @@ func (c Config) sandboxHome() utils.AbsPath { return c.Home.Join(".cache/qwen-bo
 // or other invalid .git marker causes an error. The sandbox working directory
 // uses the same resolved absolute path as the host working directory.
 //
-// It requires executable podman, pasta, node, and npm files in /usr/bin.
+// It requires crun, pasta, node, and npm in /usr/bin and the
+// distribution seccomp profile.
 //
 // The sandbox environment uses fixed defaults, inherits TERM (default
 // xterm-256color), and forwards only OPENAI_BASE_URL,

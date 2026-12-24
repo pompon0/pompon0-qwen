@@ -6,8 +6,8 @@ uses a different name. This VCS package needs no release tags: `pkgver()` uses
 the upstream commit count and abbreviated commit ID.
 
 The package installs `/usr/bin/qwen-box` and its documentation. Pacman
-manages the launcher and its sandbox dependencies, including crun, pasta, Node.js 22 or later,
-and npm. Before starting the sandbox, the launcher prepares the release or
+manages the launcher and its sandbox dependencies, including crun, pasta, the containers-common seccomp profile, Node.js 22 or
+later, and npm. Before starting the sandbox, the launcher prepares the release or
 dist-tag selected by `--qwen-version` (default `latest`). The launcher uses the
 host npm configuration and disables lifecycle scripts during setup. It mounts
 the selected Qwen installation read-only while npm inside the sandbox uses its
@@ -25,23 +25,23 @@ Runtime mounting structure:
 - Selected repository → the same absolute path: writable, except its root
   `.git` is mounted read-only.
 - Host `/usr` → sandbox `/usr`: read-only programs and libraries.
-- Host `/dev/net/tun` → sandbox `/dev/net/tun` via Podman’s device option.
+- Host `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount.
 - Launcher executable → sandbox `/opt/qwen-box`: read-only launcher and health-check.
 - Selected host npm cache entry → sandbox `/opt/qwen-code`: read-only package and dependencies.
 - `/tmp/qwen-box-run-*/rootfs/` → sandbox `/`: a temporary skeleton passed
-  to Podman with `--rootfs`, without building or downloading an image.
+  to crun through the generated OCI bundle.
 - Fresh tmpfs mounts → sandbox `/tmp` and `/run`: writable temporary files.
 - Manual Qwen sessions and ordinary host caches are not mounted. Shared state
   and caches persist; temporary mounts and skeletons are removed after the run.
 
 See the main README for the complete mount layout and cleanup behavior.
 
-The launcher selects crun and disables per-container cgroups. The Podman and
-pasta runners use separate private directories for their runtime files.
+The launcher runs crun directly with cgroups disabled. The crun and pasta
+runners use separate private directories for their runtime files.
 
 The launcher resolves endpoint names on the host and writes them to the
 sandbox's `/etc/hosts` before launch. The launcher installs the egress firewall
-and starts pasta before handing the network namespace to Podman. Local
+and starts pasta before starting crun in that network namespace. Local
 network exceptions require the
 launcher's explicit comma-separated
 `--localnet host:port,...` flag. Literal IPs and DNS names are accepted; names are
@@ -92,8 +92,8 @@ extra-x86_64-build
 
 The build requires Arch's `go>=2:1.27.3`, including its package epoch. Automatic
 toolchain downloads are disabled so the declared build dependency is enforced.
-Go caches are kept under `$srcdir`. The package runs unit tests and `go vet`;
-it does not start a real sandbox inside the build chroot.
+Go caches are kept under `$srcdir`. The package runs tests and `go vet`. Live
+crun tests require a build environment that permits unprivileged user namespaces.
 The `prepare()` phase downloads the versions pinned by `go.mod` and `go.sum`
 before building.
 

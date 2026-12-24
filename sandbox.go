@@ -69,14 +69,14 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	return runSandboxContainer(ctx, *config, runDir, qwenInstallation.Directory, cmd, policy)
 }
 
-// writeRunFiles assembles the externally managed rootfs passed to Podman; it
+// writeRunFiles assembles the externally managed rootfs passed to crun; it
 // does not build or extract a container image. It creates mount-point directories,
 // /usr symlinks, and generated hosts/hostname/passwd/group and lookup files.
-// Podman overlays separate writable tmpfs mounts on /tmp and /run, so their contents do
+// crun overlays separate writable tmpfs mounts on /tmp and /run, so their contents do
 // not live in this skeleton. The diagnostic host-canary stays outside rootfs.
 func writeRunFiles(runDir, home utils.AbsPath, mode Mode, hosts map[tcp.Host][]netip.Addr) error {
 	root := runDir.Join("rootfs")
-	// This is a mount skeleton, not an OS image. Executables and libraries come
+	// The mount skeleton provides mount points. Executables and libraries come
 	// from read-only host mounts; project, cache, and shared Qwen state persist writes.
 	for _, directory := range []string{"usr", "dev", "proc", "sys", "tmp", "run", tools.QwenInstallPath.String(), home.String()} {
 		if _, err := root.Join(directory).MkdirAll(0o700); err != nil {

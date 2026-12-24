@@ -1,0 +1,88 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"os/signal"
+	"syscall"
+
+	"github.com/containerd/containerd/v2/pkg/sys/reaper"
+	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/scope"
+	"golang.org/x/sys/unix"
+)
+
+// containerInitCommand runs the mounted launcher as PID 1 with the workload as its child.
+func containerInitCommand(workload []string) []string {
+	return append([]string{sandboxLauncherPath.String(), string(ModeContainerInit)}, workload...)
+}
+
+// runContainerInit forwards signals, reaps orphaned children, and returns the workload's exit status.
+func runContainerInit(workload []string) (int, error) {
+	if os.Getpid() != 1 {
+		return 0, fmt.Errorf("%s requires PID 1", ModeContainerInit)
+	}
+	if len(workload) == 0 {
+		return 0, fmt.Errorf("%s requires a workload command", ModeContainerInit)
+	}
+	// Subscribe before starting the child so an early exit still triggers a reap.
+	childSignals := make(chan os.Signal, 1)
+	signal.Notify(childSignals, syscall.SIGCHLD)
+	defer signal.Stop(childSignals)
+	signals := make(chan os.Signal, 16)
+	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT,
+		syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH, syscall.SIGTSTP, syscall.SIGCONT)
+	defer signal.Stop(signals)
+
+	cmd := exec.Command(workload[0], workload[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// Give the child terminal input and terminal-generated signals when init
+	// owns a controlling terminal. Keep its process group separate from init.
+	stdin := int(os.Stdin.Fd())
+	if foreground, err := unix.IoctlGetInt(stdin, unix.TIOCGPGRP); err == nil && foreground == unix.Getpgrp() {
+		cmd.SysProcAttr.Foreground = true
+		cmd.SysProcAttr.Ctty = stdin
+	}
+
+	exits, err := reaper.Default.Start(cmd)
+	if err != nil {
+		return 0, fmt.Errorf("Start(workload): %w", err)
+	}
+	return scope.Run1(context.Background(), func(ctx context.Context, s scope.Scope) (int, error) {
+		s.SpawnBg(func() error {
+			defer reaper.Default.Unsubscribe(exits)
+			for {
+				if _, err := utils.Recv(ctx, childSignals); err != nil {
+					return utils.IgnoreCancel(err)
+				}
+				if err := reaper.Reap(); err != nil {
+					s.Cancel(fmt.Errorf("Reap(workload children): %w", err))
+					return nil
+				}
+			}
+		})
+		s.SpawnBg(func() error {
+			for {
+				sig, err := utils.Recv(ctx, signals)
+				if err != nil {
+					return utils.IgnoreCancel(err)
+				}
+				if err := cmd.Process.Signal(sig); err != nil && !errors.Is(err, os.ErrProcessDone) {
+					slog.Warn("could not forward signal to workload", "signal", sig, "error", err)
+				}
+			}
+		})
+		// The reaper owns exit statuses. Its Wait consumes the workload's status
+		// while the signal task handles SIGCHLD for all children.
+		status, err := reaper.Default.Wait(cmd, exits)
+		if err != nil {
+			return 0, fmt.Errorf("Wait(workload): %w", err)
+		}
+		return status, nil
+	})
+}
