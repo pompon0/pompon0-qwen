@@ -1,4 +1,5 @@
-package tools
+// Package crun builds OCI bundles and runs containers with crun.
+package crun
 
 import (
 	"context"
@@ -22,25 +23,14 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	seccompProfile utils.AbsPath = "/usr/share/containers/seccomp.json"
+// SeccompProfile is the containers-common profile used for the workload.
+const SeccompProfile utils.AbsPath = "/usr/share/containers/seccomp.json"
 
+const (
+	crunContainerID = "qwen-box" // Each run has its own runtime state directory.
 	controlTimeout  = 30 * time.Second
 	shutdownTimeout = 3 * time.Second
 )
-
-// Crun runs a local OCI bundle as namespace root.
-type Crun struct {
-	Executable utils.AbsPath
-}
-
-// Stdio provides caller-owned file handles for the container workload.
-type Stdio struct {
-	Stdin, Stdout, Stderr *os.File
-}
-
-// ContainerName identifies a container within the runtime's private state directory.
-type ContainerName string
 
 // Mount describes one rootfs entry. Set at most one of Host, File, and Symlink.
 // With all three unset it creates a directory. Only host binds and inline
@@ -52,30 +42,31 @@ type Mount struct {
 	Writable bool
 }
 
-// ContainerConfig describes the workload user, filesystem, and environment.
-type ContainerConfig struct {
-	Name             ContainerName
+// CrunConfig describes the crun executable and the workload it runs.
+type CrunConfig struct {
+	Crun             utils.AbsPath
+	Cmd              []string
 	User             ns.User
 	NetNS            ns.NetNS
 	Mounts           map[utils.AbsPath]Mount // Keyed by container destination.
 	WorkingDirectory utils.AbsPath
 	Environment      map[string]string
-	ExtraFiles       []*os.File // Caller-owned files inherited by the container starting at FD 3.
+	Files            []*os.File // Caller-owned files indexed by container descriptor.
 }
 
 // Run starts the workload in the configured network namespace and waits for cleanup.
 // crun requires effective UID 0 in the launcher-created setup user namespace.
-// An unset stdio runs unattended with stdin, stdout, and stderr connected to the null device.
-func (c Crun) Run(ctx context.Context, config ContainerConfig, cmd []string, stdio utils.Option[Stdio]) (err error) {
+func (config *CrunConfig) Run(ctx context.Context) (err error) {
 	if uid := os.Geteuid(); uid != 0 {
-		return fmt.Errorf("Crun.Run requires effective UID 0 in the setup user namespace, got %d", uid)
+		return fmt.Errorf("CrunConfig.Run requires effective UID 0 in the setup user namespace, got %d", uid)
 	}
-	streams, attached := stdio.Get()
+	files := config.Files
+	preserved := files[min(len(files), 3):]
 	terminal := false
-	if attached {
-		// Request a TTY only when the supplied stdin and stdout are both terminals.
-		_, stdinErr := unix.IoctlGetTermios(int(streams.Stdin.Fd()), unix.TCGETS)
-		_, stdoutErr := unix.IoctlGetTermios(int(streams.Stdout.Fd()), unix.TCGETS)
+	// Request a TTY only when the supplied stdin and stdout are both terminals.
+	if len(files) >= 2 {
+		_, stdinErr := unix.IoctlGetTermios(int(files[0].Fd()), unix.TCGETS)
+		_, stdoutErr := unix.IoctlGetTermios(int(files[1].Fd()), unix.TCGETS)
 		terminal = stdinErr == nil && stdoutErr == nil
 	}
 	path, err := os.MkdirTemp("/tmp", "qwen-box-crun-")
@@ -86,12 +77,13 @@ func (c Crun) Run(ctx context.Context, config ContainerConfig, cmd []string, std
 	if err != nil {
 		return errors.Join(fmt.Errorf("NewAbsPath(crun bundle): %w", err), os.RemoveAll(path))
 	}
+	stateDir := directory.Join("state")
 	cleanupContainer := false
 	defer func() {
 		// If removal fails, keep the state directory so the container can still be found.
 		if cleanupContainer {
-			if cleanupErr := c.remove(ctx, directory, config.Name); cleanupErr != nil {
-				err = errors.Join(err, fmt.Errorf("remove container %s (state %s): %w", config.Name, directory.Join("state"), cleanupErr))
+			if cleanupErr := config.remove(ctx, stateDir); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove container %s (state %s): %w", crunContainerID, stateDir, cleanupErr))
 				return
 			}
 		}
@@ -99,8 +91,11 @@ func (c Crun) Run(ctx context.Context, config ContainerConfig, cmd []string, std
 			err = errors.Join(err, fmt.Errorf("RemoveAll(crun bundle): %w", cleanupErr))
 		}
 	}()
+	if err := os.Mkdir(stateDir.String(), 0o700); err != nil {
+		return fmt.Errorf("Mkdir(crun state): %w", err)
+	}
 	root := directory.Join("rootfs")
-	spec, err := config.spec(root, cmd, terminal)
+	spec, err := config.spec(root, terminal)
 	if err != nil {
 		return err
 	}
@@ -117,14 +112,20 @@ func (c Crun) Run(ctx context.Context, config ContainerConfig, cmd []string, std
 	}
 
 	runArgs := []string{"run", "--bundle", directory.String()}
-	if len(config.ExtraFiles) != 0 {
+	if len(preserved) != 0 {
 		// Pass configuration separately from the workload's streams and terminal.
-		runArgs = append(runArgs, "--preserve-fds", strconv.Itoa(len(config.ExtraFiles)))
+		runArgs = append(runArgs, "--preserve-fds", strconv.Itoa(len(preserved)))
 	}
-	process := c.command(ctx, directory, append(runArgs, string(config.Name))...)
-	process.ExtraFiles = config.ExtraFiles
-	if attached {
-		process.Stdin, process.Stdout, process.Stderr = streams.Stdin, streams.Stdout, streams.Stderr
+	process := config.command(ctx, stateDir, append(runArgs, crunContainerID)...)
+	process.ExtraFiles = preserved
+	if len(files) >= 1 {
+		process.Stdin = files[0]
+	}
+	if len(files) >= 2 {
+		process.Stdout = files[1]
+	}
+	if len(files) >= 3 {
+		process.Stderr = files[2]
 	}
 	// Let crun forward SIGTERM and reap the workload. Force-delete any surviving
 	// container state after the runtime exits, including after a partial startup.
@@ -239,10 +240,10 @@ func rootFSRelativePath(path utils.AbsPath) (string, error) {
 }
 
 // command shares the private runtime state between startup and cleanup.
-func (c Crun) command(ctx context.Context, directory utils.AbsPath, args ...string) *exec.Cmd {
+func (config *CrunConfig) command(ctx context.Context, stateDir utils.AbsPath, args ...string) *exec.Cmd {
 	// Disable container cgroups and keep state independent of XDG_RUNTIME_DIR.
-	options := []string{"--cgroup-manager=disabled", "--root", directory.Join("state").String()}
-	cmd := exec.CommandContext(ctx, c.Executable.String(), append(options, args...)...)
+	options := []string{"--cgroup-manager=disabled", "--root", stateDir.String()}
+	cmd := exec.CommandContext(ctx, config.Crun.String(), append(options, args...)...)
 	// Workload environment comes from the bundle. Keep runtime settings independent
 	// of host environment variables, including systemd notification sockets.
 	cmd.Env = []string{}
@@ -250,11 +251,11 @@ func (c Crun) command(ctx context.Context, directory utils.AbsPath, args ...stri
 }
 
 // remove uses a fresh context so cleanup also runs after cancellation.
-func (c Crun) remove(ctx context.Context, directory utils.AbsPath, name ContainerName) error {
+func (config *CrunConfig) remove(ctx context.Context, stateDir utils.AbsPath) error {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), controlTimeout)
 	defer cancel()
 	// A forced delete succeeds when crun run has already removed the container.
-	output, err := c.command(ctx, directory, "delete", "--force", string(name)).CombinedOutput()
+	output, err := config.command(ctx, stateDir, "delete", "--force", crunContainerID).CombinedOutput()
 	if err == nil {
 		return nil
 	}
@@ -266,7 +267,7 @@ func (c Crun) remove(ctx context.Context, directory utils.AbsPath, name Containe
 }
 
 // spec builds the OCI configuration for the generated root filesystem.
-func (config ContainerConfig) spec(root utils.AbsPath, cmd []string, terminal bool) (specs.Spec, error) {
+func (config *CrunConfig) spec(root utils.AbsPath, terminal bool) (specs.Spec, error) {
 	if err := config.User.Verify(); err != nil {
 		return specs.Spec{}, fmt.Errorf("Verify(container user): %w", err)
 	}
@@ -274,7 +275,7 @@ func (config ContainerConfig) spec(root utils.AbsPath, cmd []string, terminal bo
 	process := &specs.Process{
 		Terminal:        terminal,
 		User:            specs.User{UID: uid, GID: gid, Umask: new(uint32(0o077))},
-		Args:            cmd,
+		Args:            config.Cmd,
 		Cwd:             config.WorkingDirectory.String(),
 		Capabilities:    &specs.LinuxCapabilities{},
 		NoNewPrivileges: true,
@@ -319,7 +320,7 @@ func (config ContainerConfig) spec(root utils.AbsPath, cmd []string, terminal bo
 	}
 	// Translate the distribution's containers-common profile to OCI seccomp
 	// rules for this architecture and the workload's empty capability set.
-	profile, err := os.ReadFile(seccompProfile.String())
+	profile, err := os.ReadFile(SeccompProfile.String())
 	if err != nil {
 		return specs.Spec{}, fmt.Errorf("ReadFile(seccomp profile): %w", err)
 	}

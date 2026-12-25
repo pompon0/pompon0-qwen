@@ -3,13 +3,13 @@ package sandbox
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
 
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
 	"github.com/pompon0/pompon0-qwen/tools"
@@ -26,24 +26,14 @@ type Config struct {
 	HostTools        tools.Tools   // Host executables used to run the sandbox.
 	User             ns.User
 	Firewall         firewall.Firewall
-	EtcHosts         map[tcp.Host][]netip.Addr     // Resolved endpoints for the sandbox hosts file.
-	ExtraMounts      map[utils.AbsPath]tools.Mount // Additional rootfs entries keyed by container path.
-	ExtraFiles       []*os.File                    // Caller-owned files inherited by the container starting at FD 3.
+	EtcHosts         map[tcp.Host][]netip.Addr    // Resolved endpoints for the sandbox hosts file.
+	ExtraMounts      map[utils.AbsPath]crun.Mount // Additional rootfs entries keyed by container path.
+	Files            []*os.File
 }
 
 // Run prepares the container, applies the firewall, and reaps the workload before cleanup.
 // It starts cmd as supplied and waits for crun and pasta to clean up.
-func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[tools.Stdio]) error {
-	if uid := os.Geteuid(); uid != 0 {
-		return fmt.Errorf("sandbox supervisor requires effective UID 0 in the setup user namespace, got %d", uid)
-	}
-	if config.User.UID == 0 {
-		return errors.New("run as your ordinary host user, without sudo")
-	}
-	if err := config.User.Verify(); err != nil {
-		return fmt.Errorf("Verify(sandbox user): %w", err)
-	}
-
+func (config *Config) Run(ctx context.Context, cmd []string) error {
 	params := rootfs.Params{
 		Home:  config.Home,
 		User:  config.User,
@@ -66,13 +56,14 @@ func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[
 	}
 	// Executables and libraries come from read-only host mounts. Writes to the
 	// project, cache, and shared Qwen state persist.
-	container := tools.ContainerConfig{
-		Name:             "qwen-box", // crun in private state, so no need to randomize name.
+	container := &crun.CrunConfig{
+		Crun:             config.HostTools.Crun,
+		Cmd:              cmd,
 		User:             config.User,
 		Mounts:           mounts,
 		WorkingDirectory: config.WorkingDirectory,
 		Environment:      config.Environment(),
-		ExtraFiles:       config.ExtraFiles,
+		Files:            config.Files,
 		NetNS:            netns,
 	}
 	return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
@@ -81,14 +72,13 @@ func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[
 		if err := pasta.WaitForReady(ctx); err != nil {
 			return err
 		}
-		crun := tools.Crun{Executable: config.HostTools.Crun}
-		return crun.Run(ctx, container, cmd, stdio)
+		return container.Run(ctx)
 	})
 }
 
 // mounts builds the rootfs entry table and rejects duplicate destinations.
-func (c *Config) mounts(static map[utils.AbsPath]tools.Mount) (map[utils.AbsPath]tools.Mount, error) {
-	mounts := make(map[utils.AbsPath]tools.Mount, len(static)+len(c.ExtraMounts))
+func (c *Config) mounts(static map[utils.AbsPath]crun.Mount) (map[utils.AbsPath]crun.Mount, error) {
+	mounts := make(map[utils.AbsPath]crun.Mount, len(static)+len(c.ExtraMounts))
 	maps.Copy(mounts, static)
 	for target, mount := range c.ExtraMounts {
 		if !filepath.IsAbs(target.String()) {

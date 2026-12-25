@@ -4,8 +4,8 @@ import (
 	"os"
 	"testing"
 
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
-	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
@@ -16,7 +16,7 @@ func TestMinimalRootfs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for path, want := range map[utils.AbsPath]tools.Mount{
+	for path, want := range map[utils.AbsPath]crun.Mount{
 		"/usr":         {Host: utils.Some[utils.AbsPath]("/usr")},
 		"/dev/net/tun": {Host: utils.Some[utils.AbsPath]("/dev/net/tun"), Writable: true},
 	} {

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/pompon0/pompon0-qwen/tools"
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/utils"
 )
 
@@ -20,11 +20,11 @@ func testTempDir(t *testing.T) utils.AbsPath {
 
 func TestSandboxMounts(t *testing.T) {
 	target := testTempDir(t).Join("extra")
-	extra := tools.Mount{Host: utils.Some(testTempDir(t))}
+	extra := crun.Mount{Host: utils.Some(testTempDir(t))}
 	config := &Config{
-		ExtraMounts: map[utils.AbsPath]tools.Mount{target: extra},
+		ExtraMounts: map[utils.AbsPath]crun.Mount{target: extra},
 	}
-	static := map[utils.AbsPath]tools.Mount{"/usr": {Host: utils.Some[utils.AbsPath]("/usr")}}
+	static := map[utils.AbsPath]crun.Mount{"/usr": {Host: utils.Some[utils.AbsPath]("/usr")}}
 	mounts, err := config.mounts(static)
 	if err != nil {
 		t.Fatal(err)

@@ -86,7 +86,6 @@ func (r cmdHealthCheck) Verify() error {
 }
 
 type cmdContainer struct {
-	PrepareQwen bool                         `json:"prepareQwen,omitempty"`
 	Workload    utils.Option[[]commandArg]   `json:"workload,omitzero"`
 	HealthCheck utils.Option[cmdHealthCheck] `json:"healthCheck,omitzero"`
 }
@@ -186,15 +185,6 @@ func runInternal(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("container request requires PID 1")
 	}
 	container, _ := request.Container.Get()
-	if container.PrepareQwen {
-		home, err := utils.UserHomeDir()
-		if err != nil {
-			return 0, err
-		}
-		if err := prepareQwenState(home); err != nil {
-			return 0, err
-		}
-	}
 	if probe, healthCheck := container.HealthCheck.Get(); healthCheck {
 		return 0, runInterruptible(ctx, func(ctx context.Context) error {
 			return runHealthCheckCommand(ctx, probe)

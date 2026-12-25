@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/host"
 	"github.com/pompon0/pompon0-qwen/sandbox"
@@ -117,6 +118,9 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	}
 	switch args.Mode {
 	case ModeQwen, ModeHealthCheck:
+		if user.UID == 0 {
+			return errors.New("run as your ordinary host user, without sudo")
+		}
 		hostConfig, err := host.DiscoverConfig()
 		if err != nil {
 			return err
@@ -137,7 +141,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		if err != nil {
 			return err
 		}
-		request := cmdContainer{PrepareQwen: true}
+		var request cmdContainer
 		if args.Mode == ModeHealthCheck {
 			directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
 			if err != nil {
@@ -163,7 +167,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 			return err
 		}
 		defer input.Close()
-		mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]tools.Mount{
+		mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]crun.Mount{
 			qwenInstallPath:     {Host: utils.Some(installation.Directory)},
 			sandboxLauncherPath: initMount,
 		})
@@ -183,10 +187,9 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 			},
 			EtcHosts:    hosts,
 			ExtraMounts: mounts,
-			ExtraFiles:  []*os.File{input},
+			Files:       []*os.File{os.Stdin, os.Stdout, os.Stderr, internalConfigFD: input},
 		}
-		stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
-		return config.Run(ctx, containerInitCommand(), stdio)
+		return config.Run(ctx, containerInitCommand())
 	case ModeHelp:
 		return printHelp(os.Stdout, args.Arguments)
 	default:

@@ -9,15 +9,15 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/host"
-	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
 
-// workspaceMounts prepares the persistent home at ~/.cache/qwen-box and mounts
-// it alongside the project. The shared home survives the run.
-func workspaceMounts(config *host.Config, extra map[utils.AbsPath]tools.Mount) (map[utils.AbsPath]tools.Mount, error) {
+// workspaceMounts prepares the persistent home and Qwen state at ~/.cache/qwen-box
+// and mounts the home alongside the project. The shared home survives the run.
+func workspaceMounts(config *host.Config, extra map[utils.AbsPath]crun.Mount) (map[utils.AbsPath]crun.Mount, error) {
 	home, project := config.Home(), config.Project()
 	sandboxHome := home.Join(".cache/qwen-box")
 	if sandboxHome.Overlap(project) {
@@ -33,7 +33,7 @@ func workspaceMounts(config *host.Config, extra map[utils.AbsPath]tools.Mount) (
 	// Protect repository metadata within the otherwise writable project.
 	// A bind mount also supports the .git file used by worktrees/submodules.
 	gitPath := config.ProjectGit()
-	mounts := map[utils.AbsPath]tools.Mount{
+	mounts := map[utils.AbsPath]crun.Mount{
 		home:    {Host: utils.Some(resolvedHome), Writable: true},
 		project: {Host: utils.Some(project), Writable: true},
 		gitPath: {Host: utils.Some(gitPath)},
@@ -43,6 +43,9 @@ func workspaceMounts(config *host.Config, extra map[utils.AbsPath]tools.Mount) (
 			return nil, fmt.Errorf("duplicate mount destination %q", target)
 		}
 		mounts[target] = mount
+	}
+	if err := prepareQwenState(resolvedHome); err != nil {
+		return nil, fmt.Errorf("prepareQwenState(%s): %w", resolvedHome, err)
 	}
 	return mounts, nil
 }

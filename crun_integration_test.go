@@ -15,10 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/host"
 	"github.com/pompon0/pompon0-qwen/sandbox"
-	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
@@ -127,12 +127,12 @@ func TestCrunIntegration(t *testing.T) {
 				"POMPON_TEST_CANARY=" + canary.String(),
 				sandboxLauncherPath.String(), "-test.run=^TestCrunProbe$", "-test.v",
 			}
-			input, err := openInternalRequest(cmdInternal{Container: utils.Some(cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) })), PrepareQwen: true})})
+			input, err := openInternalRequest(cmdInternal{Container: utils.Some(cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})})
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer input.Close()
-			mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]tools.Mount{
+			mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]crun.Mount{
 				qwenInstallPath:     {Host: utils.Some(installation)},
 				sandboxLauncherPath: initMount,
 			})
@@ -151,7 +151,7 @@ func TestCrunIntegration(t *testing.T) {
 				},
 				EtcHosts:    hosts,
 				ExtraMounts: mounts,
-				ExtraFiles:  []*os.File{input},
+				Files:       []*os.File{os.Stdin, os.Stdout, os.Stderr, internalConfigFD: input},
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -179,8 +179,7 @@ func TestCrunIntegration(t *testing.T) {
 						}
 					})
 				}
-				stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
-				return config.Run(ctx, containerInitCommand(), stdio)
+				return config.Run(ctx, containerInitCommand())
 			}); err != nil {
 				t.Fatal(err)
 			}

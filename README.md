@@ -18,7 +18,7 @@ Node.js 22 or later and npm. The launcher prepares Qwen Code with npm before
 starting the sandbox. Run as your ordinary user on a Linux kernel with user
 namespaces, nftables, and recursive read-only bind mounts. The launcher maps the
 caller’s UID and GID to 0 in the setup user namespace because crun’s management
-path requires namespace root. `Crun.Run` reports an error for any other effective
+path requires namespace root. `CrunConfig.Run` reports an error for any other effective
 UID. The OCI bundle maps those IDs back to the caller’s original UID and GID in
 the workload namespace, preserving host workspace ownership. Each map uses a
 single UID and GID.
@@ -100,8 +100,8 @@ and forwards its arguments.
 
 ### Qwen configuration
 
-Configure Qwen and sign in from inside qwen-box. The in-container launcher
-creates `~/.qwen` in the writable sandbox home before starting Qwen.
+Configure Qwen and sign in from inside qwen-box. The launcher creates
+`~/.cache/qwen-box/.qwen` on the host before starting the container.
 
 - Sandbox settings, sessions, and credentials persist across launches in the
   host's `~/.cache/qwen-box/.qwen`. Manual Qwen runs use the host's own
@@ -216,7 +216,7 @@ their equivalents under the well-known NAT64 prefix.
 | `main.go` | CLI entry point, launcher flags, localnet resolution, command validation, help, signals, and exit status |
 | `config.go` | Git repository discovery, state paths, environment |
 | `tools/tools.go` | Host executable discovery |
-| `tools/crun.go` | OCI bundle, crun commands, and private runtime state |
+| `crun/crun.go` | OCI bundle, crun commands, and private runtime state |
 | `tools/pasta.go` | pasta configuration for the launcher-managed network namespace |
 | `tools/npm.go`, `tools/qwen_state.go` | npm installation and Qwen sandbox configuration |
 | `firewall/` | nftables destination policy and explicit localnet TCP/UDP exceptions |
@@ -325,9 +325,9 @@ Remote MCP services have their own scope.
 | Option | Why qwen-box sets it |
 | --- | --- |
 | `--cgroup-manager=disabled` | Starts the container without a delegated cgroup subtree. |
-| `--root <bundle>/state` | Keeps crun state in the runner’s temporary directory, independent of the caller’s runtime environment. |
-| `run --bundle <bundle> <name>` | Starts the workload from the generated OCI configuration and attaches the supplied streams. |
-| `delete --force <name>` | Removes any container state that remains after the runner has reaped crun. |
+| `--root <bundle>/state` | Gives each run its own mode-0700 state directory, independent of the caller’s runtime environment. |
+| `run --bundle <bundle> qwen-box` | Starts the workload from the generated OCI configuration and attaches the supplied streams. The container ID is scoped to the run’s state directory. |
+| `delete --force qwen-box` | Removes any container state that remains after the runner has reaped crun. |
 
 The bundle points to the read-only root filesystem and sets the UID and GID
 mappings, working directory, namespaces, mounts, and security settings described

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
@@ -36,8 +37,8 @@ func Discover() (Tools, error) {
 		}
 		*path = resolved
 	}
-	if err := unix.Access(seccompProfile.String(), unix.R_OK); err != nil {
-		return Tools{}, fmt.Errorf("Access(%s): %w", seccompProfile, err)
+	if err := unix.Access(crun.SeccompProfile.String(), unix.R_OK); err != nil {
+		return Tools{}, fmt.Errorf("Access(%s): %w", crun.SeccompProfile, err)
 	}
 	return t, nil
 }

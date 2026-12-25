@@ -2,22 +2,24 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
-	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
@@ -62,11 +64,11 @@ func inSandboxSupervisor(t *testing.T) (ns.User, bool) {
 }
 
 // testCrun builds a real OCI bundle configuration inside the setup namespaces.
-func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
+func testCrun(t *testing.T) (*crun.CrunConfig, bool) {
 	t.Helper()
 	user, ready := inSandboxSupervisor(t)
 	if !ready {
-		return tools.Crun{}, tools.ContainerConfig{}, false
+		return nil, false
 	}
 	executable, err := exec.LookPath("crun")
 	if err != nil {
@@ -76,7 +78,7 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat("/usr/share/containers/seccomp.json"); os.IsNotExist(err) {
+	if _, err := os.Stat(crun.SeccompProfile.String()); os.IsNotExist(err) {
 		t.Skip("missing the containers-common seccomp profile")
 	}
 	testExe, err := os.Executable()
@@ -116,15 +118,20 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	crun := tools.Crun{Executable: runtime}
-	mounts[sandboxLauncherPath] = tools.Mount{Host: utils.Some(launcher)}
-	mounts["/workspace"] = tools.Mount{Host: utils.Some(workspace), Writable: true}
-	return crun, tools.ContainerConfig{
-		Name:             tools.ContainerName("qwen-crun-test-" + strings.ToLower(rand.Text())),
+	mounts[sandboxLauncherPath] = crun.Mount{Host: utils.Some(launcher)}
+	mounts["/workspace"] = crun.Mount{Host: utils.Some(workspace), Writable: true}
+	null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = null.Close() })
+	return &crun.CrunConfig{
+		Crun:             runtime,
 		User:             user,
 		NetNS:            namespace,
 		Mounts:           mounts,
 		WorkingDirectory: "/workspace",
+		Files:            []*os.File{null, null, null},
 		Environment: map[string]string{
 			"PATH": "/usr/bin", "EXPECTED_UID": fmt.Sprint(user.UID), "EXPECTED_GID": fmt.Sprint(user.GID), "EXPECTED_NETNS": netns, "SETUP_FILTERS": setupFilters,
 		},
@@ -148,29 +155,34 @@ func TestRootNamespaceAttrsHighIDs(t *testing.T) {
 	}
 }
 
-func testContainerInit(t *testing.T, config *tools.ContainerConfig, request cmdContainer) {
+func testContainerInit(t *testing.T, config *crun.CrunConfig, request cmdContainer) {
 	t.Helper()
+	config.Cmd = containerInitCommand()
 	input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = input.Close() })
-	config.ExtraFiles = []*os.File{input}
+	if len(config.Files) == internalConfigFD {
+		config.Files = append(config.Files, input)
+	} else {
+		config.Files[internalConfigFD] = input
+	}
 }
 
 func TestCrunRunRequiresSetupUID(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("requires a nonzero effective UID")
 	}
-	crun := tools.Crun{Executable: "/missing-crun"}
-	err := crun.Run(t.Context(), tools.ContainerConfig{}, []string{"/usr/bin/true"}, utils.None[tools.Stdio]())
+	config := &crun.CrunConfig{Crun: "/missing-crun", Cmd: []string{"/usr/bin/true"}}
+	err := config.Run(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "requires effective UID 0 in the setup user namespace") {
 		t.Fatalf("expected a setup UID error, got %v", err)
 	}
 }
 
 func TestCrunWorkloadExitStatus(t *testing.T) {
-	crun, config, ready := testCrun(t)
+	config, ready := testCrun(t)
 	if !ready {
 		return
 	}
@@ -187,8 +199,8 @@ func TestCrunWorkloadExitStatus(t *testing.T) {
 			cmd := []string{"/bin/bash", "-c", test.command}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
-			err := crun.Run(ctx, config, containerInitCommand(), utils.None[tools.Stdio]())
+			testContainerInit(t, config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+			err := config.Run(ctx)
 			if test.want == 0 {
 				if err != nil {
 					t.Fatalf("successful process returned %v", err)
@@ -203,27 +215,30 @@ func TestCrunWorkloadExitStatus(t *testing.T) {
 }
 
 func TestCrunSandboxAndStdio(t *testing.T) {
-	crun, config, ready := testCrun(t)
+	config, ready := testCrun(t)
 	if !ready {
 		return
 	}
 	workspace := config.Mounts["/workspace"].Host.OrPanic("missing workspace host path")
+	if err := prepareQwenState(workspace); err != nil {
+		t.Fatal(err)
+	}
 	private := workspace.Join(".git")
 	if _, err := private.MkdirAll(0o700); err != nil {
 		t.Fatal(err)
 	}
-	config.Mounts["/workspace/.git"] = tools.Mount{Host: utils.Some(private)}
-	config.Mounts["/opt/mount-probe"] = tools.Mount{Host: utils.Some(private)}
+	config.Mounts["/workspace/.git"] = crun.Mount{Host: utils.Some(private)}
+	config.Mounts["/opt/mount-probe"] = crun.Mount{Host: utils.Some(private)}
 	config.Environment["HOME"] = "/workspace"
 	hostConfig := testTempDir(t).Join("host, config")
 	if err := os.WriteFile(hostConfig.String(), []byte("read-only configuration"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	config.Mounts["/workspace/overlay"] = tools.Mount{Host: utils.Some(hostConfig)}
-	config.Mounts["/workspace/inline"] = tools.Mount{File: utils.Some([]byte("inline configuration"))}
-	config.Mounts["/workspace/empty"] = tools.Mount{File: utils.Some([]byte{}), Writable: true}
-	config.Mounts["/etc/writable"] = tools.Mount{File: utils.Some([]byte("generated")), Writable: true}
-	config.Mounts["/dev/net/probe"] = tools.Mount{Host: utils.Some[utils.AbsPath]("/dev/null"), Writable: true}
+	config.Mounts["/workspace/overlay"] = crun.Mount{Host: utils.Some(hostConfig)}
+	config.Mounts["/workspace/inline"] = crun.Mount{File: utils.Some([]byte("inline configuration"))}
+	config.Mounts["/workspace/empty"] = crun.Mount{File: utils.Some([]byte{}), Writable: true}
+	config.Mounts["/etc/writable"] = crun.Mount{File: utils.Some([]byte("generated")), Writable: true}
+	config.Mounts["/dev/net/probe"] = crun.Mount{Host: utils.Some[utils.AbsPath]("/dev/null"), Writable: true}
 
 	newStream := func(name string) *os.File {
 		t.Helper()
@@ -235,11 +250,14 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 		return file
 	}
 	input, output, diagnostics := newStream("stdin"), newStream("stdout"), newStream("stderr")
-	if _, err := input.WriteString("input\n"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := input.Seek(0, 0); err != nil {
-		t.Fatal(err)
+	extra := newStream("fd4")
+	for file, contents := range map[*os.File]string{input: "input\n", extra: "extra\n"} {
+		if _, err := file.WriteString(contents); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := file.Seek(0, 0); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cmd := []string{"/bin/bash", "-ec", `
 [[ $(id -u) == "$EXPECTED_UID" && $(id -g) == "$EXPECTED_GID" ]]
@@ -273,12 +291,15 @@ if (printf probe > overlay) 2>/dev/null; then exit 1; fi
 if (printf probe > inline) 2>/dev/null; then exit 1; fi
 touch /tmp/write-probe /run/write-probe /dev/shm/write-probe /workspace/result
 read -r line
+read -r extra <&4
+[[ $extra == extra ]]
 printf '%s' "$line"
 printf diagnostic >&2
 `}
-	stdio := utils.Some(tools.Stdio{Stdin: input, Stdout: output, Stderr: diagnostics})
-	testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) })), PrepareQwen: true})
-	if err := crun.Run(t.Context(), config, containerInitCommand(), stdio); err != nil {
+	config.Files = []*os.File{input, output, diagnostics}
+	testContainerInit(t, config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+	config.Files = append(config.Files, extra)
+	if err := config.Run(t.Context()); err != nil {
 		data, _ := os.ReadFile(diagnostics.Name())
 		t.Fatalf("run crun: %v\n%s", err, data)
 	}
@@ -305,8 +326,28 @@ printf diagnostic >&2
 	}
 }
 
+func TestCrunWithPartialStdio(t *testing.T) {
+	config, ready := testCrun(t)
+	if !ready {
+		return
+	}
+	output, err := os.Create(testTempDir(t).Join("stdout").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	config.Files = []*os.File{config.Files[0], output}
+	config.Cmd = []string{"/bin/bash", "-ec", `printf diagnostic >&2; printf output`}
+	if err := config.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(output.Name()); err != nil || string(data) != "output" {
+		t.Fatalf("stdout = %q, %v", data, err)
+	}
+}
+
 func TestCrunCancellationRemovesContainer(t *testing.T) {
-	crun, config, ready := testCrun(t)
+	config, ready := testCrun(t)
 	if !ready {
 		return
 	}
@@ -315,10 +356,12 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 		{name: "requires forced deletion", prefix: "trap '' TERM; "},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			config := config
-			config.Name += tools.ContainerName("-" + strconv.Itoa(len(test.prefix)))
-			ready := config.Mounts["/workspace"].Host.OrPanic("missing workspace host path").Join("ready")
-			t.Cleanup(func() { _ = os.Remove(ready.String()) })
+			t.Parallel()
+			config := *config
+			workspace := testTempDir(t)
+			config.Mounts = maps.Clone(config.Mounts)
+			config.Mounts["/workspace"] = crun.Mount{Host: utils.Some(workspace), Writable: true}
+			ready := workspace.Join("ready")
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 			var bundle string
@@ -337,27 +380,18 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 							return err
 						}
 					}
-					paths, err := filepath.Glob("/tmp/qwen-box-crun-*/state/" + string(config.Name) + "/status")
-					if err != nil || len(paths) != 1 {
-						return fmt.Errorf("locate crun state: %v (%v)", paths, err)
-					}
-					data, err := os.ReadFile(paths[0])
+					var err error
+					bundle, pid, err = findCrunState(workspace)
 					if err != nil {
-						return err
+						return fmt.Errorf("findCrunState(%s): %w", workspace, err)
 					}
-					var state struct{ PID int }
-					if err := json.Unmarshal(data, &state); err != nil {
-						return err
-					}
-					pid = state.PID
-					bundle = filepath.Dir(filepath.Dir(filepath.Dir(paths[0])))
 					if _, err := os.Stat(filepath.Join(bundle, "rootfs", "etc", "hosts")); err != nil {
 						return fmt.Errorf("Stat(bundle rootfs/etc/hosts): %w", err)
 					}
 					cancel()
 					return nil
 				})
-				return crun.Run(ctx, config, containerInitCommand(), utils.None[tools.Stdio]())
+				return config.Run(ctx)
 			})
 			if !errors.Is(err, context.Canceled) || pid <= 0 {
 				t.Fatalf("unexpected cancellation: %v, workload PID %d", err, pid)
@@ -384,8 +418,52 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 	}
 }
 
+// findCrunState identifies the test container by its unique workspace mount.
+func findCrunState(workspace utils.AbsPath) (string, int, error) {
+	paths, err := filepath.Glob("/tmp/qwen-box-crun-*/state/*/status")
+	if err != nil {
+		return "", 0, err
+	}
+	for _, path := range paths {
+		bundle := filepath.Join(filepath.Dir(path), "../..")
+		data, err := os.ReadFile(filepath.Join(bundle, "config.json"))
+		if os.IsNotExist(err) || os.IsPermission(err) {
+			continue
+		}
+		if err != nil {
+			return "", 0, err
+		}
+		var config specs.Spec
+		if err := json.Unmarshal(data, &config); err != nil {
+			return "", 0, err
+		}
+		if !slices.ContainsFunc(config.Mounts, func(m specs.Mount) bool {
+			return m.Destination == "/workspace" && m.Source == workspace.String()
+		}) {
+			continue
+		}
+		info, err := os.Stat(filepath.Join(bundle, "state"))
+		if err != nil {
+			return "", 0, err
+		}
+		if info.Mode().Perm() != 0o700 {
+			return "", 0, fmt.Errorf("crun state directory has permissions %04o, want 0700", info.Mode().Perm())
+		}
+		data, err = os.ReadFile(path)
+		if err != nil {
+			return "", 0, err
+		}
+		var state struct{ PID int }
+		if err := json.Unmarshal(data, &state); err != nil {
+			return "", 0, err
+		}
+		return bundle, state.PID, nil
+	}
+	return "", 0, errors.New("no crun state matched the workspace")
+}
+
 func TestCrunInteractiveTerminal(t *testing.T) {
-	crun, config, ready := testCrun(t)
+	config, ready := testCrun(t)
 	if !ready {
 		return
 	}
@@ -410,7 +488,7 @@ func TestCrunInteractiveTerminal(t *testing.T) {
 	if _, err := master.WriteString("interactive input\n"); err != nil {
 		t.Fatal(err)
 	}
-	stdio := utils.Some(tools.Stdio{Stdin: slave, Stdout: slave, Stderr: slave})
+	config.Files = []*os.File{slave, slave, slave}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	cmd := []string{"/bin/bash", "-ec", `
@@ -422,8 +500,8 @@ read -r _ _ _ _ pgrp _ _ foreground _ < "/proc/$$/stat"
 read -r line
 printf '%s' "$line" > result
 `, "pty-probe", "\xff raw argument"}
-	testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
-	if err := crun.Run(ctx, config, containerInitCommand(), stdio); err != nil {
+	testContainerInit(t, config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+	if err := config.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(config.Mounts["/workspace"].Host.OrPanic("missing workspace host path").Join("result").String()); err != nil || string(data) != "interactive input" {
@@ -432,7 +510,7 @@ printf '%s' "$line" > result
 }
 
 func TestCrunInitReapsOrphan(t *testing.T) {
-	crun, config, ready := testCrun(t)
+	config, ready := testCrun(t)
 	if !ready {
 		return
 	}
@@ -444,8 +522,8 @@ grep -q $'^PPid:\t1$' "/proc/$orphan/status"
 touch /workspace/release
 while [[ -e "/proc/$orphan" ]]; do sleep 0.01; done
 `}
-	testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
-	if err := crun.Run(ctx, config, containerInitCommand(), utils.None[tools.Stdio]()); err != nil {
+	testContainerInit(t, config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+	if err := config.Run(ctx); err != nil {
 		t.Fatalf("orphan was not adopted and reaped: %v", err)
 	}
 }

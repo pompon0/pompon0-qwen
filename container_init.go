@@ -10,23 +10,23 @@ import (
 	"syscall"
 
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
-	"github.com/pompon0/pompon0-qwen/tools"
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"golang.org/x/sys/unix"
 )
 
 // containerInitMount makes the launcher executable available as the container's init.
-func containerInitMount() (tools.Mount, error) {
+func containerInitMount() (crun.Mount, error) {
 	executable, err := os.Executable()
 	if err != nil {
-		return tools.Mount{}, fmt.Errorf("Executable(): %w", err)
+		return crun.Mount{}, fmt.Errorf("Executable(): %w", err)
 	}
 	launcher, err := utils.NewAbsPath(executable)
 	if err != nil {
-		return tools.Mount{}, fmt.Errorf("NewAbsPath(launcher): %w", err)
+		return crun.Mount{}, fmt.Errorf("NewAbsPath(launcher): %w", err)
 	}
-	return tools.Mount{Host: utils.Some(launcher)}, nil
+	return crun.Mount{Host: utils.Some(launcher)}, nil
 }
 
 // runContainerInit forwards signals, reaps orphaned children, and returns the workload's exit status.

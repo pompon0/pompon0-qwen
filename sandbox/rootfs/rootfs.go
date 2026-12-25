@@ -12,7 +12,7 @@ import (
 	"strings"
 	"text/template"
 
-	"github.com/pompon0/pompon0-qwen/tools"
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
@@ -31,13 +31,13 @@ type Params struct {
 // Generate describes the rootfs and its static bind mounts.
 // It collects directories and symlinks from .empty and .symlink markers
 // and renders .tmpl files into inline files with the suffix removed.
-func (p Params) Generate() (map[utils.AbsPath]tools.Mount, error) {
+func (p Params) Generate() (map[utils.AbsPath]crun.Mount, error) {
 	data, err := fs.Sub(templates, "data")
 	if err != nil {
 		return nil, fmt.Errorf("Sub(data): %w", err)
 	}
-	mounts := make(map[utils.AbsPath]tools.Mount)
-	add := func(target utils.AbsPath, mount tools.Mount) error {
+	mounts := make(map[utils.AbsPath]crun.Mount)
+	add := func(target utils.AbsPath, mount crun.Mount) error {
 		if _, exists := mounts[target]; exists {
 			return fmt.Errorf("duplicate mount destination %q", target)
 		}
@@ -52,12 +52,12 @@ func (p Params) Generate() (map[utils.AbsPath]tools.Mount, error) {
 			return nil
 		}
 		if entry.IsDir() {
-			return add(utils.AbsPath("/"+name), tools.Mount{})
+			return add(utils.AbsPath("/"+name), crun.Mount{})
 		}
 		extension := path.Ext(name)
 		target := utils.AbsPath("/" + strings.TrimSuffix(name, extension))
 		if extension == ".empty" {
-			return add(target, tools.Mount{})
+			return add(target, crun.Mount{})
 		}
 		source, err := fs.ReadFile(data, name)
 		if err != nil {
@@ -78,10 +78,10 @@ func (p Params) Generate() (map[utils.AbsPath]tools.Mount, error) {
 			default:
 				return fmt.Errorf("invalid mount marker %q", name)
 			}
-			return add(target, tools.Mount{Host: utils.Some(target), Writable: extension == ".write"})
+			return add(target, crun.Mount{Host: utils.Some(target), Writable: extension == ".write"})
 		case ".symlink":
 			linkTarget := utils.AbsPath(strings.TrimSpace(string(source)))
-			return add(target, tools.Mount{Symlink: utils.Some(linkTarget)})
+			return add(target, crun.Mount{Symlink: utils.Some(linkTarget)})
 		}
 		tmpl, err := template.New(name).Parse(string(source))
 		if err != nil {
@@ -91,7 +91,7 @@ func (p Params) Generate() (map[utils.AbsPath]tools.Mount, error) {
 		if err := tmpl.Execute(&content, p); err != nil {
 			return fmt.Errorf("Execute(%s): %w", name, err)
 		}
-		return add(utils.AbsPath("/"+strings.TrimSuffix(name, ".tmpl")), tools.Mount{File: utils.Some(content.Bytes())})
+		return add(utils.AbsPath("/"+strings.TrimSuffix(name, ".tmpl")), crun.Mount{File: utils.Some(content.Bytes())})
 	})
 	if err != nil {
 		return nil, err
