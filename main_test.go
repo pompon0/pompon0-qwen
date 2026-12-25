@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os/exec"
 	"slices"
 	"strings"
 	"syscall"
@@ -10,6 +11,14 @@ import (
 
 	"github.com/pompon0/pompon0-qwen/tools"
 )
+
+func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
+	processErr := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 23").Run()
+	err := errors.Join(processErr, errors.New("cleanup failed"))
+	if code, ok := exitCode(err); !ok || code != 23 {
+		t.Fatalf("exitCode(%v) = %d, %t, want 23, true", err, code, ok)
+	}
+}
 
 func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
 	for _, test := range []struct {
@@ -204,7 +213,7 @@ func TestSandboxSupervisorParsesArguments(t *testing.T) {
 		{args: []string{"help", "health-check"}, want: "Usage: qwen-box [options] health-check"},
 		{args: []string{"--unknown-launcher-option"}, want: "unknown flag: --unknown-launcher-option", fail: true},
 	} {
-		cmd := sandboxProcess(t.Context(), append([]string{string(ModeSandbox)}, test.args...))
+		cmd := sandboxSupervisor(t.Context(), test.args)
 		output, err := cmd.CombinedOutput()
 		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 			t.Skipf("cannot create the setup namespaces: %v", err)

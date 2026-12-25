@@ -1,22 +1,32 @@
 package firewall
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
 
-// Firewall describes the destinations permitted by the supervisor.
+// PingGroupRange specifies the inclusive GIDs allowed to open unprivileged ping sockets.
+type PingGroupRange struct {
+	Low, High uint32
+}
+
+// Firewall describes the destinations and ping socket access permitted by the supervisor.
 type Firewall struct {
-	Blocked []netip.Prefix
-	Allowed []netip.AddrPort // Explicit destination exceptions to Blocked.
+	Blocked        []netip.Prefix
+	Allowed        []netip.AddrPort // Explicit destination exceptions to Blocked.
+	PingGroupRange utils.Option[PingGroupRange] // When unset, preserve the namespace's ping group range.
 }
 
 // LocalPrefixes contains fixed local and special-use ranges. Publicly routable host and LAN addresses are treated
@@ -55,7 +65,7 @@ var LocalPrefixes = []netip.Prefix{
 }
 
 // Install validates and applies the firewall in the target network namespace.
-func (policy Firewall) Install(namespace ns.NetNS) error {
+func (policy Firewall) Install(ctx context.Context, namespace ns.NetNS) error {
 	for _, prefix := range policy.Blocked {
 		if !prefix.IsValid() || prefix.Addr().Zone() != "" {
 			return fmt.Errorf("invalid blocked prefix %s", prefix)
@@ -65,6 +75,10 @@ func (policy Firewall) Install(namespace ns.NetNS) error {
 		if !ap.IsValid() || ap.Port() == 0 || ap.Addr().Zone() != "" {
 			return fmt.Errorf("invalid allowed endpoint %s", ap)
 		}
+	}
+	pingGroups, setPingGroups := policy.PingGroupRange.Get()
+	if setPingGroups && pingGroups.Low > pingGroups.High {
+		return fmt.Errorf("invalid ping group range %d–%d", pingGroups.Low, pingGroups.High)
 	}
 
 	connection, err := namespace.OpenNFTables()
@@ -91,9 +105,18 @@ func (policy Firewall) Install(namespace ns.NetNS) error {
 			connection.AddRule(&nftables.Rule{Table: table, Chain: installed, Exprs: expressions})
 		}
 	}
-	// Commit the complete policy atomically.
+	// Commit the packet filtering rules atomically.
 	if err := connection.Flush(); err != nil {
 		return fmt.Errorf("nftables.Flush(): %w", err)
+	}
+	if setPingGroups {
+		if err := namespace.SetPingGroupRange(pingGroups.Low, pingGroups.High); err != nil {
+			if !errors.Is(err, unix.EROFS) {
+				return err
+			}
+			// A nested launcher can inherit a read-only /proc/sys mount.
+			slog.DebugContext(ctx, "cannot enable unprivileged ping sockets on read-only procfs")
+		}
 	}
 	return nil
 }

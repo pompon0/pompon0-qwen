@@ -10,25 +10,49 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
+	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
 	"github.com/spf13/pflag"
 )
 
-// codeError carries the shell exit status for a signal or a terminated workload.
-type codeError int
+// qwenInstallPath is the container path for the read-only Qwen installation.
+const qwenInstallPath utils.AbsPath = "/opt/qwen-code"
 
-func (e codeError) Error() string { return fmt.Sprintf("exit status %d", e) }
+// signalError reports a signal received directly by the launcher.
+type signalError syscall.Signal
 
-func (e codeError) exitCode() int { return int(e) }
+func (e signalError) Error() string { return fmt.Sprintf("received %s", syscall.Signal(e)) }
+
+func (e signalError) ExitCode() int { return 128 + int(e) }
+
+// exitCode extracts a shell exit code from an error chain.
+func exitCode(err error) (int, bool) {
+	exit, ok := errors.AsType[interface {
+		error
+		ExitCode() int
+	}](err)
+	if !ok {
+		return 0, false
+	}
+	if processExit, ok := exit.(*exec.ExitError); ok {
+		if status, ok := processExit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+			return 128 + int(status.Signal()), true
+		}
+	}
+	return exit.ExitCode(), true
+}
 
 func main() {
 	ctx := context.Background()
@@ -38,13 +62,13 @@ func main() {
 		mode = Mode(arguments[0])
 	}
 	switch mode {
-	case ModeSandbox, ModeContainerInit, ModeHealthCheckProbe:
+	case ModeSandbox, ModeContainerInit, ModeQwenInit, ModeHealthCheckProbe:
 		// Keep newly created files and directories private. Child processes
 		// inherit the mask.
 		syscall.Umask(0o077)
 	}
-	if mode == ModeContainerInit {
-		status, err := runContainerInit(ctx, arguments[1:])
+	if mode == ModeContainerInit || mode == ModeQwenInit {
+		status, err := runContainerInit(ctx, mode, arguments[1:])
 		if err != nil {
 			slog.Error("container init failed", slog.Any("error", err))
 			os.Exit(1)
@@ -64,7 +88,7 @@ func main() {
 			if err != nil {
 				return utils.IgnoreCancel(err)
 			}
-			return codeError(128 + int(sig.(syscall.Signal)))
+			return signalError(sig.(syscall.Signal))
 		})
 		switch mode {
 		case ModeSandbox:
@@ -76,27 +100,87 @@ func main() {
 		}
 	})
 	if err != nil {
+		code, ok := exitCode(err)
+		if !ok {
+			code = 1
+		}
 		// The sandbox subprocess already reports errors before it exits.
-		if status, ok := err.(codeError); ok && mode != ModeSandbox && mode != ModeHealthCheckProbe {
-			os.Exit(status.exitCode())
+		if mode != ModeSandbox && mode != ModeHealthCheckProbe {
+			switch err.(type) {
+			case *exec.ExitError, signalError:
+				os.Exit(code)
+			}
 		}
 		slog.Error("sandbox failed", slog.Any("error", err))
-		if codeErr, ok := errors.AsType[codeError](err); ok {
-			os.Exit(codeErr.exitCode())
-		}
-		os.Exit(1)
+		os.Exit(code)
 	}
 }
 
 // runSandboxCommand parses and dispatches public commands inside the sandbox supervisor.
 func runSandboxCommand(ctx context.Context, arguments []string) error {
-	args, err := parseArgs(arguments)
+	if len(arguments) < 2 {
+		return fmt.Errorf("%s requires caller UID and GID", ModeSandbox)
+	}
+	uid, err := strconv.ParseUint(arguments[0], 10, 32)
+	if err != nil {
+		return fmt.Errorf("parse caller UID: %w", err)
+	}
+	gid, err := strconv.ParseUint(arguments[1], 10, 32)
+	if err != nil {
+		return fmt.Errorf("parse caller GID: %w", err)
+	}
+	args, err := parseArgs(arguments[2:])
 	if err != nil {
 		return err
 	}
 	switch args.Mode {
 	case ModeQwen, ModeHealthCheck:
-		return runSandbox(ctx, args)
+		config, err := sandbox.Discover(ns.User{UID: int(uid), GID: int(gid)})
+		if err != nil {
+			return err
+		}
+		config.Firewall.Allowed, config.EtcHosts, err = args.Localnet.Resolve(ctx)
+		if err != nil {
+			return err
+		}
+		initMount, err := containerInitMount()
+		if err != nil {
+			return err
+		}
+		installation, err := config.Host.Tools().InstallNPMPackage(ctx, tools.NPMPackage{
+			Name:    "@qwen-code/qwen-code",
+			Bin:     "qwen",
+			Version: args.Version,
+		})
+		if err != nil {
+			return err
+		}
+		config.ExtraMounts = map[utils.AbsPath]tools.Mount{
+			qwenInstallPath:     {Host: installation.Directory},
+			sandboxLauncherPath: initMount,
+		}
+		var cmd []string
+		if args.Mode == ModeHealthCheck {
+			directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
+			if err != nil {
+				return fmt.Errorf("MkdirTemp(health check): %w", err)
+			}
+			defer os.RemoveAll(directory)
+			canaryDir, err := utils.NewAbsPath(directory)
+			if err != nil {
+				return fmt.Errorf("NewAbsPath(health check directory): %w", err)
+			}
+			canary, err := writeHostCanary(canaryDir)
+			if err != nil {
+				return err
+			}
+			cmd = []string{sandboxLauncherPath.String(), string(ModeHealthCheckProbe), canary.String(), installation.EntryPoint}
+		} else {
+			entryPoint := qwenInstallPath.Join(installation.EntryPoint)
+			cmd = append([]string{config.Host.Tools().Node.String(), entryPoint.String()}, args.Arguments...)
+		}
+		stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
+		return config.Run(ctx, containerInitCommand(ModeQwenInit, cmd), stdio)
 	case ModeHelp:
 		return printHelp(os.Stdout, args.Arguments)
 	default:
@@ -119,7 +203,7 @@ func runHealthCheckCommand(ctx context.Context, arguments []string) error {
 	if !filepath.IsAbs(canary) {
 		return fmt.Errorf("host canary path %q must be absolute", canary)
 	}
-	return runHealthCheck(ctx, utils.AbsPath(canary), tools.QwenInstallPath.Join(args.Arguments[1]), os.Stdout)
+	return runHealthCheck(ctx, utils.AbsPath(canary), qwenInstallPath.Join(args.Arguments[1]), os.Stdout)
 }
 
 type Mode string
@@ -133,6 +217,7 @@ const (
 	ModeHealthCheckProbe Mode = "internal-health-check-probe"
 	ModeSandbox          Mode = "internal-sandbox"
 	ModeContainerInit    Mode = "internal-container-init"
+	ModeQwenInit         Mode = "internal-qwen-init"
 )
 
 // Localnet lists explicitly allowed TCP/UDP host:port destinations.
@@ -300,7 +385,7 @@ Other local network exceptions require --localnet; Qwen settings and arguments c
 Requires crun, pasta, the containers-common seccomp profile, Node.js, and npm.
 npm prepares the selected Qwen version on the host before the sandbox starts.
 Launcher runs share writable Qwen state and caches, separately from manual runs.
-Selected host ~/.qwen configuration entries are mounted read-only.
+Configure Qwen inside the sandbox. Its settings persist in ~/.cache/qwen-box/.qwen on the host.
 Configuration and packaging: https://github.com/pompon0/pompon0-qwen#readme
 `
 	if len(arguments) == 1 {

@@ -20,8 +20,8 @@ Runtime mounting structure:
 
 - Host `~/.cache/qwen-box/` → sandbox `HOME`: writable home shared across
   launcher runs and repositories.
-- Selected host `~/.qwen` configuration entries → the same sandbox paths:
-  read-only overlays. OAuth logins performed inside the sandbox persist there.
+- Qwen settings and OAuth logins are stored in the writable sandbox home and
+  persist across launcher runs.
 - Selected repository → the same absolute path: writable, except its root
   `.git` is mounted read-only.
 - Host `/usr` → sandbox `/usr`: read-only programs and libraries.

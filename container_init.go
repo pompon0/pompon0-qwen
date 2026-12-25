@@ -10,23 +10,37 @@ import (
 	"syscall"
 
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
+	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"golang.org/x/sys/unix"
 )
 
+// containerInitMount makes the launcher executable available as the container's init.
+func containerInitMount() (tools.Mount, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return tools.Mount{}, fmt.Errorf("Executable(): %w", err)
+	}
+	launcher, err := utils.NewAbsPath(executable)
+	if err != nil {
+		return tools.Mount{}, fmt.Errorf("NewAbsPath(launcher): %w", err)
+	}
+	return tools.Mount{Host: launcher}, nil
+}
+
 // containerInitCommand runs the mounted launcher as PID 1 with the workload as its child.
-func containerInitCommand(workload []string) []string {
-	return append([]string{sandboxLauncherPath.String(), string(ModeContainerInit)}, workload...)
+func containerInitCommand(mode Mode, workload []string) []string {
+	return append([]string{sandboxLauncherPath.String(), string(mode)}, workload...)
 }
 
 // runContainerInit forwards signals, reaps orphaned children, and returns the workload's exit status.
-func runContainerInit(ctx context.Context, workload []string) (int, error) {
+func runContainerInit(ctx context.Context, mode Mode, workload []string) (int, error) {
 	if os.Getpid() != 1 {
-		return 0, fmt.Errorf("%s requires PID 1", ModeContainerInit)
+		return 0, fmt.Errorf("%s requires PID 1", mode)
 	}
 	if len(workload) == 0 {
-		return 0, fmt.Errorf("%s requires a workload command", ModeContainerInit)
+		return 0, fmt.Errorf("%s requires a workload command", mode)
 	}
 	// Subscribe before starting the child so an early exit still triggers a reap.
 	childSignals := make(chan os.Signal, 1)
@@ -36,6 +50,16 @@ func runContainerInit(ctx context.Context, workload []string) (int, error) {
 	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT,
 		syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH, syscall.SIGTSTP, syscall.SIGCONT)
 	defer signal.Stop(signals)
+
+	if mode == ModeQwenInit {
+		home, err := utils.UserHomeDir()
+		if err != nil {
+			return 0, err
+		}
+		if err := prepareQwenState(home); err != nil {
+			return 0, err
+		}
+	}
 
 	cmd := exec.CommandContext(ctx, workload[0], workload[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

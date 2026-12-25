@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pompon0/pompon0-qwen/firewall"
+	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
@@ -27,7 +27,7 @@ import (
 func TestMain(m *testing.M) {
 	// The launcher re-executes the test binary for sandbox supervision and container init.
 	// Use the production entry point before Go's test flag parser runs.
-	if len(os.Args) > 1 && (Mode(os.Args[1]) == ModeSandbox || Mode(os.Args[1]) == ModeContainerInit) {
+	if len(os.Args) > 1 && (Mode(os.Args[1]) == ModeSandbox || Mode(os.Args[1]) == ModeContainerInit || Mode(os.Args[1]) == ModeQwenInit) {
 		main()
 		return
 	}
@@ -40,12 +40,9 @@ func TestCrunIntegration(t *testing.T) {
 	if os.Getenv("POMPON_CRUN_INTEGRATION") != "1" {
 		t.Skip("set POMPON_CRUN_INTEGRATION=1 to test a live rootless crun sandbox")
 	}
-	if !inSandboxSupervisor(t) {
+	user, ready := inSandboxSupervisor(t)
+	if !ready {
 		return
-	}
-	user, err := sandboxUser()
-	if err != nil {
-		t.Fatal(err)
 	}
 	for _, test := range []struct {
 		name, network string
@@ -73,53 +70,67 @@ func TestCrunIntegration(t *testing.T) {
 			modelAddress := netip.MustParseAddrPort(model.Listener.Addr().String())
 			deniedAddress := netip.MustParseAddrPort(other.Listener.Addr().String())
 			directory := testTempDir(t)
-			root := directory.Join("run")
-			installation := root.Join("qwen")
-			config := Config{Project: directory.Join("project"), Home: directory.Join("home"), WorkingDirectory: directory.Join("project/nested"), Tools: tools.Tools{Crun: "/usr/bin/crun", Pasta: "/usr/bin/pasta", Node: "/usr/bin/node", NPM: "/usr/bin/npm"}}
-			for _, path := range []utils.AbsPath{config.Project.Join(".git"), config.WorkingDirectory, config.Home.Join(".qwen"), config.Home.Join(".cache"), config.sandboxHome(), installation} {
+			installation := directory.Join("qwen")
+			home := directory.Join("home")
+			project := home.Join("project")
+			wd := project.Join("nested")
+			for _, path := range []utils.AbsPath{project.Join(".git"), wd, home.Join(".qwen"), home.Join(".cache"), installation} {
 				if _, err := path.MkdirAll(0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
+			t.Setenv("HOME", home.String())
+			t.Chdir(wd.String())
+			config, err := sandbox.Discover(user)
+			if err != nil {
+				t.Fatal(err)
+			}
+			initMount, err := containerInitMount()
+			if err != nil {
+				t.Fatal(err)
+			}
+			config.ExtraMounts = map[utils.AbsPath]tools.Mount{
+				qwenInstallPath:     {Host: installation},
+				sandboxLauncherPath: initMount,
+			}
 			for _, name := range []string{".qwen/settings.json", ".qwen/.env", ".qwen/manual-session", "host-secret", ".cache/manual-cache"} {
-				if err := os.WriteFile(config.Home.Join(name).String(), []byte("host data"), 0o600); err != nil {
+				if err := os.WriteFile(config.Host.Home().Join(name).String(), []byte("host data"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
 			if err := os.WriteFile(installation.Join("installation-probe").String(), []byte("installation"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := tools.PrepareQwenState(config.sandboxHome()); err != nil {
+			canary, err := writeHostCanary(directory)
+			if err != nil {
 				t.Fatal(err)
-			}
-			cmd := []string{
-				"/usr/bin/env",
-				"POMPON_CRUN_PROBE=1",
-				"POMPON_TEST_UID=" + strconv.Itoa(user.UID),
-				"POMPON_TEST_GID=" + strconv.Itoa(user.GID),
-				"POMPON_TEST_PROJECT=" + config.Project.String(),
-				"POMPON_TEST_CWD=" + config.WorkingDirectory.String(),
-				"POMPON_TEST_MODEL=" + modelAddress.String(),
-				"POMPON_TEST_DENIED=" + deniedAddress.String(),
-				"POMPON_TEST_CANARY=" + root.Join("host-canary").String(),
-				sandboxLauncherPath.String(), "-test.run=^TestCrunProbe$", "-test.v",
 			}
 			invocation, err := parseArgs([]string{"--localnet=" + modelAddress.String(), "health-check"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			config.Localnet, config.Hosts, err = invocation.Localnet.Resolve(t.Context())
+			allowed, hosts, err := invocation.Localnet.Resolve(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
-			config.Hosts[integrationModelHost] = []netip.Addr{bind}
-			if err := writeRunFiles(root, config.Home, user, ModeHealthCheck, config.Hosts); err != nil {
-				t.Fatal(err)
-			}
-			policy := firewall.Firewall{Blocked: firewall.LocalPrefixes, Allowed: config.Localnet}
+			hosts[integrationModelHost] = []netip.Addr{bind}
+			config.EtcHosts = hosts
+			config.Firewall.Allowed = allowed
 			// Overlapping IPv4 and IPv6 ranges must remain valid policy inputs.
-			policy.Blocked = append(slices.Clone(policy.Blocked), netip.PrefixFrom(bind, bind.BitLen()),
+			config.Firewall.Blocked = append(slices.Clone(config.Firewall.Blocked), netip.PrefixFrom(bind, bind.BitLen()),
 				netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("fd00::/8"))
+			cmd := []string{
+				"/usr/bin/env",
+				"POMPON_CRUN_PROBE=1",
+				"POMPON_TEST_UID=" + strconv.Itoa(user.UID),
+				"POMPON_TEST_GID=" + strconv.Itoa(user.GID),
+				"POMPON_TEST_PROJECT=" + config.Host.Project().String(),
+				"POMPON_TEST_CWD=" + config.Host.WD().String(),
+				"POMPON_TEST_MODEL=" + modelAddress.String(),
+				"POMPON_TEST_DENIED=" + deniedAddress.String(),
+				"POMPON_TEST_CANARY=" + canary.String(),
+				sandboxLauncherPath.String(), "-test.run=^TestCrunProbe$", "-test.v",
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			if err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
@@ -146,14 +157,24 @@ func TestCrunIntegration(t *testing.T) {
 						}
 					})
 				}
-				return runSandboxContainer(ctx, config, user, root, installation, cmd, policy)
+				stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
+				return config.Run(ctx, containerInitCommand(ModeQwenInit, cmd), stdio)
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := os.Stat(config.sandboxHome().Join(".qwen/tmp/session-probe").String()); err != nil {
+			sandboxHome := config.Host.Home().Join(".cache/qwen-box")
+			for _, name := range []string{"settings.json", ".env"} {
+				if data, err := os.ReadFile(sandboxHome.Join(".qwen").Join(name).String()); err != nil || string(data) != "sandbox data" {
+					t.Fatalf("Qwen configuration %s did not persist: %q, %v", name, data, err)
+				}
+				if data, err := os.ReadFile(home.Join(".qwen").Join(name).String()); err != nil || string(data) != "host data" {
+					t.Fatalf("host Qwen configuration %s changed: %q, %v", name, data, err)
+				}
+			}
+			if _, err := os.Stat(sandboxHome.Join(".qwen/tmp/session-probe").String()); err != nil {
 				t.Fatalf("private session data did not persist: %v", err)
 			}
-			if data, err := os.ReadFile(config.sandboxHome().Join("shared-home-probe").String()); err != nil || string(data) != "cached" {
+			if data, err := os.ReadFile(sandboxHome.Join("shared-home-probe").String()); err != nil || string(data) != "cached" {
 				t.Fatalf("home writes did not persist: %q, %v", data, err)
 			}
 		})
@@ -222,7 +243,7 @@ func TestCrunProbe(t *testing.T) {
 	if filesystem.Flags&unix.ST_RDONLY == 0 {
 		t.Fatal("host /usr is writable")
 	}
-	installationProbe := tools.QwenInstallPath.Join("installation-probe")
+	installationProbe := qwenInstallPath.Join("installation-probe")
 	if data, err := os.ReadFile(installationProbe.String()); err != nil || string(data) != "installation" {
 		t.Fatalf("Qwen installation is missing: %q, %v", data, err)
 	}
@@ -258,16 +279,15 @@ func TestCrunProbe(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	settings := home.Join(".qwen/settings.json")
-	if data, err := os.ReadFile(settings.String()); err != nil || string(data) != "host data" {
-		t.Fatalf("host Qwen settings are not shared: %q, %v", data, err)
-	}
-	if err := os.WriteFile(settings.String(), []byte("changed"), 0o600); !errors.Is(err, unix.EROFS) {
-		t.Fatalf("Qwen settings must be read-only: %v", err)
-	}
 	qwen := home.Join(".qwen")
-	if err := os.WriteFile(qwen.Join(".env").String(), []byte("changed"), 0o600); !errors.Is(err, unix.EROFS) {
-		t.Fatalf("Qwen environment must be read-only: %v", err)
+	for _, name := range []string{"settings.json", ".env"} {
+		path := qwen.Join(name)
+		if _, err := os.Stat(path.String()); !os.IsNotExist(err) {
+			t.Fatalf("host Qwen configuration %s exposed: %v", name, err)
+		}
+		if err := os.WriteFile(path.String(), []byte("sandbox data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := os.Stat(qwen.Join("manual-session").String()); !os.IsNotExist(err) {
 		t.Fatalf("manual Qwen session exposed: %v", err)

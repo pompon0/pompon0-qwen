@@ -207,3 +207,12 @@ func probeEgress(ctx context.Context, blocked, allowed []netip.AddrPort) error {
 	}
 	return fmt.Errorf("FAIL: allowed TCP: %w", errors.Join(failures...))
 }
+
+// writeHostCanary creates the diagnostic file outside the container rootfs.
+func writeHostCanary(directory utils.AbsPath) (utils.AbsPath, error) {
+	canary := directory.Join("host-canary")
+	if err := os.WriteFile(canary.String(), nil, 0o600); err != nil {
+		return "", fmt.Errorf("WriteFile(host-canary): %w", err)
+	}
+	return canary, nil
+}

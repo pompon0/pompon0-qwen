@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/google/nftables/expr"
+	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
 
@@ -20,8 +21,9 @@ func TestInstallFirewallRejectsInvalidPolicyEntries(t *testing.T) {
 		{Firewall{Allowed: []netip.AddrPort{{}}}, "invalid allowed endpoint"},
 		{Firewall{Allowed: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:0")}}, "invalid allowed endpoint"},
 		{Firewall{Allowed: []netip.AddrPort{netip.MustParseAddrPort("[fe80::1%eth0]:8000")}}, "invalid allowed endpoint"},
+		{Firewall{PingGroupRange: utils.Some(PingGroupRange{Low: 2, High: 1})}, "invalid ping group range"},
 	} {
-		if err := test.policy.Install(ns.NetNS{}); err == nil || !strings.HasPrefix(err.Error(), test.want) {
+		if err := test.policy.Install(t.Context(), ns.NetNS{}); err == nil || !strings.HasPrefix(err.Error(), test.want) {
 			t.Errorf("install(%+v) = %v, want %q", test.policy, err, test.want)
 		}
 	}

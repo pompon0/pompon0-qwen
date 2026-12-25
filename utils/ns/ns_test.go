@@ -37,6 +37,10 @@ func TestNetNSStartAndWait(t *testing.T) {
 		return
 	}
 
+	if user := GetUser(); user.UID != 0 || user.GID != 0 {
+		t.Fatalf("GetUser() = %+v, want namespace UID and GID 0", user)
+	}
+
 	// Start cannot use this thread. Wait runs here after the starting goroutine returns.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()

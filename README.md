@@ -100,22 +100,15 @@ and forwards its arguments.
 
 ### Qwen configuration
 
-Configure the model and endpoint in your normal host `~/.qwen/settings.json`.
-For OAuth, sign in from inside qwen-box.
+Configure Qwen and sign in from inside qwen-box. The in-container launcher
+creates `~/.qwen` in the writable sandbox home before starting Qwen.
 
-- `HOME` keeps the resolved host home path and is backed by
-  `~/.cache/qwen-box`. Sandbox `~/.qwen` lives in that cached home.
-- Existing host `~/.qwen/settings.json`, `.env`, `QWEN.md`, `commands/`, `skills/`,
-  and `rules/` are mounted read-only at the same paths inside sandbox `.qwen`.
-  Edit these inputs on the host. Configuration entries must not be symlinks.
-- Qwen creates its OAuth credentials inside the sandbox when you sign in or
-  authorize an MCP server. Sessions, credentials, and other Qwen state persist in
-  shared launcher state. Manual host Qwen sessions are not mounted.
-- If host configuration is absent, Qwen can create launcher-owned configuration.
-  Qwen settings and credentials never grant local network access; use the explicit
-  launcher `--localnet` flag for firewall exceptions.
-- The host `.qwen` directory must not be a symlink. New launcher state and cache
-  directories use mode 0700; existing directory permissions are unchanged.
+- Sandbox settings, sessions, and credentials persist across launches in the
+  host's `~/.cache/qwen-box/.qwen`. Manual Qwen runs use the host's own
+  `~/.qwen`.
+- Use `--localnet` to allow a model endpoint through the sandbox firewall.
+- The sandbox `.qwen` directory must be a directory. Newly created state and
+  cache directories use mode 0700.
 
 ### Persistent and temporary storage
 
@@ -127,8 +120,6 @@ host home path.
 - Repository's root `.git` → same path: read-only overlay on the project mount.
 - `~/.cache/qwen-box/` → sandbox `HOME`: writable home shared across
   launcher executions and repositories.
-- Selected host `~/.qwen/` configuration entries → the same paths inside
-  sandbox `.qwen`: read-only overlays on the writable launcher state.
 - `/usr` → the same path: read-only host programs and libraries.
 - `/etc/ssl/certs` and `/etc/ca-certificates` → the same paths, when present:
   read-only host CA trust material for TLS verification.
@@ -146,7 +137,7 @@ host home path.
 
 ### Model configuration example
 
-Configure an Ollama model in the host's `~/.qwen/settings.json`:
+Configure an Ollama model in the sandbox's `~/.qwen/settings.json`:
 
 ```json
 {
@@ -168,7 +159,7 @@ Configure an Ollama model in the host's `~/.qwen/settings.json`:
 ```
 
 The `ollama` value is a placeholder for a server without authentication. For a
-provider requiring a real API key, Qwen can load it from the host's shared
+provider requiring a real API key, Qwen can load it from the sandbox's
 `~/.qwen/.env` file using the variable named by `envKey`.
 See [Qwen Code authentication](https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/auth.md)
 for provider and credential configuration.
@@ -229,7 +220,7 @@ their equivalents under the well-known NAT64 prefix.
 | `tools/npm.go`, `tools/qwen_state.go` | npm installation and Qwen sandbox configuration |
 | `firewall/` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs and workload selection |
-| `filegen/` | Sandbox file generation from embedded templates in `filegen/data/` |
+| `rootfs/` | Sandbox file generation from embedded templates in `rootfs/data/` |
 | `supervisor.go` | Namespace setup, pasta and crun lifecycle, and cleanup |
 | `check.go` | Native Go sandbox health-check, including Qwen installation and execution |
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |

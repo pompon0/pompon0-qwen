@@ -32,11 +32,6 @@ type Crun struct {
 	Executable utils.AbsPath
 }
 
-// ContainerUser is the caller's UID and GID as seen by the workload.
-type ContainerUser struct {
-	UID, GID int
-}
-
 // Stdio provides caller-owned file handles for the container workload.
 type Stdio struct {
 	Stdin, Stdout, Stderr *os.File
@@ -47,14 +42,14 @@ type ContainerName string
 
 // Mount binds a host source path into the container. It is read-only by default.
 type Mount struct {
-	Source   utils.AbsPath
+	Host     utils.AbsPath
 	Writable bool
 }
 
 // ContainerConfig describes the workload user, filesystem, and environment.
 type ContainerConfig struct {
 	Name             ContainerName
-	User             ContainerUser
+	User             ns.User
 	NetNS            ns.NetNS
 	RootFS           utils.AbsPath
 	WorkingDirectory utils.AbsPath
@@ -214,7 +209,7 @@ func (config ContainerConfig) spec(cmd []string, terminal bool) (specs.Spec, err
 			options = append(options, "rro")
 		}
 		spec.Mounts = append(spec.Mounts, specs.Mount{
-			Destination: target.String(), Type: "bind", Source: mount.Source.String(), Options: options,
+			Destination: target.String(), Type: "bind", Source: mount.Host.String(), Options: options,
 		})
 	}
 

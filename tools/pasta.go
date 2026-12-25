@@ -121,11 +121,14 @@ func (p *Pasta) Run(ctx context.Context) (err error) {
 
 func (p *Pasta) command(ctx context.Context, pidFile utils.AbsPath) *exec.Cmd {
 	ipv4, ipv6 := pastaNetworks[0], pastaNetworks[1]
-	return exec.CommandContext(ctx, p.executable.String(),
+	cmd := exec.CommandContext(ctx, p.executable.String(),
 		"--foreground", "--quiet", "--netns-only", "--netns", p.networkNamespace.Path().String(), "--no-netns-quit",
 		"--runas", "0:0", "--pid", pidFile.String(), "--config-net", "--ns-ifname", pastaTAP,
 		// Distinct guest addresses keep explicitly allowed local endpoints reachable.
 		"-a", ipv4.address.Addr().String(), "-n", strconv.Itoa(ipv4.address.Bits()), "-g", ipv4.gateway.String(),
 		"-a", ipv6.address.Addr().String(), "-g", ipv6.gateway.String(), "--no-map-gw",
 		"--dns", "none", "--search", "none", "-t", "none", "-u", "none", "-T", "none", "-U", "none")
+	// pasta selects its mode from argv[0], even when the executable resolves to passt.
+	cmd.Args[0] = "pasta"
+	return cmd
 }
