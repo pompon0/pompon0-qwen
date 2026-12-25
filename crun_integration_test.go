@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +18,7 @@ import (
 	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
 	"golang.org/x/sys/unix"
@@ -27,7 +27,7 @@ import (
 func TestMain(m *testing.M) {
 	// The launcher re-executes the test binary for sandbox supervision and container init.
 	// Use the production entry point before Go's test flag parser runs.
-	if len(os.Args) > 1 && (Mode(os.Args[1]) == ModeSandbox || Mode(os.Args[1]) == ModeContainerInit || Mode(os.Args[1]) == ModeQwenInit) {
+	if len(os.Args) > 1 && os.Args[1] == internalCommand {
 		main()
 		return
 	}
@@ -122,8 +122,8 @@ func TestCrunIntegration(t *testing.T) {
 			cmd := []string{
 				"/usr/bin/env",
 				"POMPON_CRUN_PROBE=1",
-				"POMPON_TEST_UID=" + strconv.Itoa(user.UID),
-				"POMPON_TEST_GID=" + strconv.Itoa(user.GID),
+				"POMPON_TEST_UID=" + fmt.Sprint(user.UID),
+				"POMPON_TEST_GID=" + fmt.Sprint(user.GID),
 				"POMPON_TEST_PROJECT=" + config.Host.Project().String(),
 				"POMPON_TEST_CWD=" + config.Host.WD().String(),
 				"POMPON_TEST_MODEL=" + modelAddress.String(),
@@ -131,6 +131,12 @@ func TestCrunIntegration(t *testing.T) {
 				"POMPON_TEST_CANARY=" + canary.String(),
 				sandboxLauncherPath.String(), "-test.run=^TestCrunProbe$", "-test.v",
 			}
+			input, err := openInternalRequest(cmdInternal{Container: utils.Some(cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) })), PrepareQwen: true})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			config.ExtraFiles = []*os.File{input}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			if err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
@@ -158,7 +164,7 @@ func TestCrunIntegration(t *testing.T) {
 					})
 				}
 				stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
-				return config.Run(ctx, containerInitCommand(ModeQwenInit, cmd), stdio)
+				return config.Run(ctx, containerInitCommand(), stdio)
 			}); err != nil {
 				t.Fatal(err)
 			}
@@ -218,8 +224,9 @@ func TestCrunProbe(t *testing.T) {
 	if os.Getenv("POMPON_CRUN_PROBE") != "1" {
 		t.Skip("only executed inside the integration sandbox")
 	}
-	if strconv.Itoa(os.Getuid()) != os.Getenv("POMPON_TEST_UID") || strconv.Itoa(os.Getgid()) != os.Getenv("POMPON_TEST_GID") {
-		t.Fatalf("sandbox did not preserve the caller's UID:GID, got %d:%d", os.Getuid(), os.Getgid())
+	user := ns.GetUser()
+	if fmt.Sprint(user.UID) != os.Getenv("POMPON_TEST_UID") || fmt.Sprint(user.GID) != os.Getenv("POMPON_TEST_GID") {
+		t.Fatalf("sandbox did not preserve the caller's UID:GID, got %d:%d", user.UID, user.GID)
 	}
 	if err := verifyCapabilities(); err != nil {
 		t.Fatal(err)

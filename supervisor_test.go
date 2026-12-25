@@ -31,22 +31,25 @@ func inSandboxSupervisor(t *testing.T) (ns.User, bool) {
 	const callerUID = "QWEN_TEST_CALLER_UID"
 	const callerGID = "QWEN_TEST_CALLER_GID"
 	if os.Getenv(child) == t.Name() {
-		uid, err := strconv.Atoi(os.Getenv(callerUID))
+		uid, err := strconv.ParseUint(os.Getenv(callerUID), 10, 32)
 		if err != nil {
 			t.Fatal(err)
 		}
-		gid, err := strconv.Atoi(os.Getenv(callerGID))
+		gid, err := strconv.ParseUint(os.Getenv(callerGID), 10, 32)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return ns.User{UID: uid, GID: gid}, true
+		return ns.User{UID: uint32(uid), GID: uint32(gid)}, true
 	}
 	if os.Geteuid() == 0 {
 		t.Skip("requires a non-root caller")
 	}
 	user := ns.GetUser()
-	cmd := sandboxProcess(t.Context(), user, []string{"-test.run=^" + regexp.QuoteMeta(t.Name()) + "$", "-test.v"})
-	cmd.Env = append(os.Environ(), child+"="+t.Name(), callerUID+"="+strconv.Itoa(user.UID), callerGID+"="+strconv.Itoa(user.GID))
+	cmd, err := sandboxProcess(t.Context(), user, []string{"-test.run=^" + regexp.QuoteMeta(t.Name()) + "$", "-test.v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(os.Environ(), child+"="+t.Name(), fmt.Sprintf("%s=%d", callerUID, user.UID), fmt.Sprintf("%s=%d", callerGID, user.GID))
 	output, err := cmd.CombinedOutput()
 	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
 		t.Skipf("cannot create the setup namespaces: %v", err)
@@ -118,7 +121,7 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 		RootFS:           params.Root,
 		WorkingDirectory: "/workspace",
 		Environment: map[string]string{
-			"PATH": "/usr/bin", "EXPECTED_UID": strconv.Itoa(user.UID), "EXPECTED_GID": strconv.Itoa(user.GID), "EXPECTED_NETNS": netns, "SETUP_FILTERS": setupFilters,
+			"PATH": "/usr/bin", "EXPECTED_UID": fmt.Sprint(user.UID), "EXPECTED_GID": fmt.Sprint(user.GID), "EXPECTED_NETNS": netns, "SETUP_FILTERS": setupFilters,
 		},
 		Mounts: map[utils.AbsPath]tools.Mount{
 			sandboxLauncherPath: {Host: launcher},
@@ -126,6 +129,33 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 			"/workspace":        {Host: workspace, Writable: true},
 		},
 	}, true
+}
+
+func TestRootNamespaceAttrsHighIDs(t *testing.T) {
+	user := ns.User{UID: 1 << 31, GID: 1000}
+	attrs, err := rootNamespaceAttrs(user, syscall.CLONE_NEWUSER)
+	if strconv.IntSize == 32 {
+		if err == nil {
+			t.Fatal("accepted a UID too large for a signed 32-bit mapping")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := attrs.UidMappings[0].HostID; int64(got) != int64(user.UID) {
+		t.Fatalf("mapped UID = %d, want %d", got, user.UID)
+	}
+}
+
+func testContainerInit(t *testing.T, config *tools.ContainerConfig, request cmdContainer) {
+	t.Helper()
+	input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = input.Close() })
+	config.ExtraFiles = []*os.File{input}
 }
 
 func TestCrunRunRequiresSetupUID(t *testing.T) {
@@ -157,7 +187,8 @@ func TestCrunWorkloadExitStatus(t *testing.T) {
 			cmd := []string{"/bin/bash", "-c", test.command}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			err := crun.Run(ctx, config, containerInitCommand(ModeContainerInit, cmd), utils.None[tools.Stdio]())
+			testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+			err := crun.Run(ctx, config, containerInitCommand(), utils.None[tools.Stdio]())
 			if test.want == 0 {
 				if err != nil {
 					t.Fatalf("successful process returned %v", err)
@@ -211,7 +242,7 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 [[ $(id -u) == "$EXPECTED_UID" && $(id -g) == "$EXPECTED_GID" ]]
 [[ $(readlink /proc/self/ns/net) == "$EXPECTED_NETNS" ]]
 [[ $PPID == 1 ]]
-grep -zFxq internal-qwen-init /proc/1/cmdline
+grep -zFxq internal /proc/1/cmdline
 [[ -d "$HOME/.qwen" ]]
 printf settings > "$HOME/.qwen/settings.json"
 [[ $(hostname) == qwen-box ]]
@@ -233,7 +264,8 @@ printf '%s' "$line"
 printf diagnostic >&2
 `}
 	stdio := utils.Some(tools.Stdio{Stdin: input, Stdout: output, Stderr: diagnostics})
-	if err := crun.Run(t.Context(), config, containerInitCommand(ModeQwenInit, cmd), stdio); err != nil {
+	testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) })), PrepareQwen: true})
+	if err := crun.Run(t.Context(), config, containerInitCommand(), stdio); err != nil {
 		data, _ := os.ReadFile(diagnostics.Name())
 		t.Fatalf("run crun: %v\n%s", err, data)
 	}
@@ -278,6 +310,8 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 			defer cancel()
 			var bundle string
 			var pid int
+			cmd := []string{"/bin/bash", "-c", test.prefix + "touch ready; exec sleep 30"}
+			testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
 			err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
 				s.SpawnBg(func() error {
 					for {
@@ -307,8 +341,7 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 					cancel()
 					return nil
 				})
-				cmd := []string{"/bin/bash", "-c", test.prefix + "touch ready; exec sleep 30"}
-				return crun.Run(ctx, config, containerInitCommand(ModeContainerInit, cmd), utils.None[tools.Stdio]())
+				return crun.Run(ctx, config, containerInitCommand(), utils.None[tools.Stdio]())
 			})
 			if !errors.Is(err, context.Canceled) || pid <= 0 {
 				t.Fatalf("unexpected cancellation: %v, workload PID %d", err, pid)
@@ -366,12 +399,15 @@ func TestCrunInteractiveTerminal(t *testing.T) {
 	defer cancel()
 	cmd := []string{"/bin/bash", "-ec", `
 [[ -t 0 && -t 1 && -t 2 ]]
+[[ ! -e /proc/$$/fd/3 ]]
+[[ $1 == $'\xff raw argument' ]]
 read -r _ _ _ _ pgrp _ _ foreground _ < "/proc/$$/stat"
 [[ $pgrp == "$foreground" ]]
 read -r line
 printf '%s' "$line" > result
-`}
-	if err := crun.Run(ctx, config, containerInitCommand(ModeContainerInit, cmd), stdio); err != nil {
+`, "pty-probe", "\xff raw argument"}
+	testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+	if err := crun.Run(ctx, config, containerInitCommand(), stdio); err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(config.Mounts["/workspace"].Host.Join("result").String()); err != nil || string(data) != "interactive input" {
@@ -392,7 +428,8 @@ grep -q $'^PPid:\t1$' "/proc/$orphan/status"
 touch /workspace/release
 while [[ -e "/proc/$orphan" ]]; do sleep 0.01; done
 `}
-	if err := crun.Run(ctx, config, containerInitCommand(ModeContainerInit, cmd), utils.None[tools.Stdio]()); err != nil {
+	testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+	if err := crun.Run(ctx, config, containerInitCommand(), utils.None[tools.Stdio]()); err != nil {
 		t.Fatalf("orphan was not adopted and reaped: %v", err)
 	}
 }

@@ -12,9 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 
@@ -57,47 +55,22 @@ func exitCode(err error) (int, bool) {
 func main() {
 	ctx := context.Background()
 	arguments := os.Args[1:]
-	var mode Mode
-	if len(arguments) != 0 {
-		mode = Mode(arguments[0])
-	}
-	switch mode {
-	case ModeSandbox, ModeContainerInit, ModeQwenInit, ModeHealthCheckProbe:
-		// Keep newly created files and directories private. Child processes
-		// inherit the mask.
+	if len(arguments) != 0 && arguments[0] == internalCommand {
+		// Keep newly created files and directories private. Child processes inherit the mask.
 		syscall.Umask(0o077)
-	}
-	if mode == ModeContainerInit || mode == ModeQwenInit {
-		status, err := runContainerInit(ctx, mode, arguments[1:])
+		status, err := runInternal(ctx)
 		if err != nil {
-			slog.Error("container init failed", slog.Any("error", err))
-			os.Exit(1)
+			slog.Error("sandbox failed", slog.Any("error", err))
+			var ok bool
+			if status, ok = exitCode(err); !ok {
+				status = 1
+			}
 		}
 		os.Exit(status)
 	}
 
-	signals := make(chan os.Signal, 1)
-	// Handle SIGTERM so cancellation can stop and reap children, join scoped
-	// tasks, and remove temporary files before exiting. Linux does not normally
-	// kill children when a parent exits. The container also needs explicit
-	// removal if its attached CLI exits before the workload does.
-	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
-	err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
-		s.SpawnBg(func() error {
-			sig, err := utils.Recv(ctx, signals)
-			if err != nil {
-				return utils.IgnoreCancel(err)
-			}
-			return signalError(sig.(syscall.Signal))
-		})
-		switch mode {
-		case ModeSandbox:
-			return runSandboxCommand(ctx, arguments[1:])
-		case ModeHealthCheckProbe:
-			return runHealthCheckCommand(ctx, arguments)
-		default:
-			return startSandbox(ctx, arguments)
-		}
+	err := runInterruptible(ctx, func(ctx context.Context) error {
+		return startSandbox(ctx, arguments)
 	})
 	if err != nil {
 		code, ok := exitCode(err)
@@ -105,37 +78,44 @@ func main() {
 			code = 1
 		}
 		// The sandbox subprocess already reports errors before it exits.
-		if mode != ModeSandbox && mode != ModeHealthCheckProbe {
-			switch err.(type) {
-			case *exec.ExitError, signalError:
-				os.Exit(code)
-			}
+		switch err.(type) {
+		case *exec.ExitError, signalError:
+			os.Exit(code)
 		}
 		slog.Error("sandbox failed", slog.Any("error", err))
 		os.Exit(code)
 	}
 }
 
+func runInterruptible(ctx context.Context, run func(context.Context) error) error {
+	signals := make(chan os.Signal, 1)
+	// Handle SIGTERM so cancellation can stop and reap children, join scoped
+	// tasks, and remove temporary files before exiting. Linux does not normally
+	// kill children when a parent exits. The container also needs explicit
+	// removal if its attached CLI exits before the workload does.
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
+		s.SpawnBg(func() error {
+			sig, err := utils.Recv(ctx, signals)
+			if err != nil {
+				return utils.IgnoreCancel(err)
+			}
+			return signalError(sig.(syscall.Signal))
+		})
+		return run(ctx)
+	})
+}
+
 // runSandboxCommand parses and dispatches public commands inside the sandbox supervisor.
-func runSandboxCommand(ctx context.Context, arguments []string) error {
-	if len(arguments) < 2 {
-		return fmt.Errorf("%s requires caller UID and GID", ModeSandbox)
-	}
-	uid, err := strconv.ParseUint(arguments[0], 10, 32)
-	if err != nil {
-		return fmt.Errorf("parse caller UID: %w", err)
-	}
-	gid, err := strconv.ParseUint(arguments[1], 10, 32)
-	if err != nil {
-		return fmt.Errorf("parse caller GID: %w", err)
-	}
-	args, err := parseArgs(arguments[2:])
+func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) error {
+	args, err := parseArgs(arguments)
 	if err != nil {
 		return err
 	}
 	switch args.Mode {
 	case ModeQwen, ModeHealthCheck:
-		config, err := sandbox.Discover(ns.User{UID: int(uid), GID: int(gid)})
+		config, err := sandbox.Discover(user)
 		if err != nil {
 			return err
 		}
@@ -159,28 +139,35 @@ func runSandboxCommand(ctx context.Context, arguments []string) error {
 			qwenInstallPath:     {Host: installation.Directory},
 			sandboxLauncherPath: initMount,
 		}
-		var cmd []string
+		request := cmdContainer{PrepareQwen: true}
 		if args.Mode == ModeHealthCheck {
 			directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
 			if err != nil {
 				return fmt.Errorf("MkdirTemp(health check): %w", err)
 			}
 			defer os.RemoveAll(directory)
-			canaryDir, err := utils.NewAbsPath(directory)
+			runDir, err := utils.NewAbsPath(directory)
 			if err != nil {
 				return fmt.Errorf("NewAbsPath(health check directory): %w", err)
 			}
-			canary, err := writeHostCanary(canaryDir)
+			canary, err := writeHostCanary(runDir)
 			if err != nil {
 				return err
 			}
-			cmd = []string{sandboxLauncherPath.String(), string(ModeHealthCheckProbe), canary.String(), installation.EntryPoint}
+			request.HealthCheck = utils.Some(cmdHealthCheck{Canary: canary, EntryPoint: installation.EntryPoint})
 		} else {
 			entryPoint := qwenInstallPath.Join(installation.EntryPoint)
-			cmd = append([]string{config.Host.Tools().Node.String(), entryPoint.String()}, args.Arguments...)
+			cmd := append([]string{config.Host.Tools().Node.String(), entryPoint.String()}, args.Arguments...)
+			request.Workload = utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))
 		}
+		input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
+		if err != nil {
+			return err
+		}
+		defer input.Close()
+		config.ExtraFiles = []*os.File{input}
 		stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
-		return config.Run(ctx, containerInitCommand(ModeQwenInit, cmd), stdio)
+		return config.Run(ctx, containerInitCommand(), stdio)
 	case ModeHelp:
 		return printHelp(os.Stdout, args.Arguments)
 	default:
@@ -188,22 +175,10 @@ func runSandboxCommand(ctx context.Context, arguments []string) error {
 	}
 }
 
-// runHealthCheckCommand parses and runs the probe inside the workload container.
-func runHealthCheckCommand(ctx context.Context, arguments []string) error {
-	args, err := parseArgs(arguments)
-	if err != nil {
-		return err
-	}
-	if args.Mode == ModeHelp {
-		return printHelp(os.Stdout, args.Arguments)
-	}
+// runHealthCheckCommand runs the probe inside the workload container.
+func runHealthCheckCommand(ctx context.Context, request cmdHealthCheck) error {
 	ctx = withLogger(ctx, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})))
-	// The host canary should be absent inside the container.
-	canary := args.Arguments[0]
-	if !filepath.IsAbs(canary) {
-		return fmt.Errorf("host canary path %q must be absolute", canary)
-	}
-	return runHealthCheck(ctx, utils.AbsPath(canary), qwenInstallPath.Join(args.Arguments[1]), os.Stdout)
+	return runHealthCheck(ctx, request.Canary, qwenInstallPath.Join(request.EntryPoint), os.Stdout)
 }
 
 type Mode string
@@ -212,12 +187,6 @@ const (
 	ModeQwen        Mode = "qwen"
 	ModeHealthCheck Mode = "health-check"
 	ModeHelp        Mode = "help"
-	// The probe runs inside the sandbox and bypasses host configuration discovery.
-	// It must never load project code, Qwen configuration, or hooks.
-	ModeHealthCheckProbe Mode = "internal-health-check-probe"
-	ModeSandbox          Mode = "internal-sandbox"
-	ModeContainerInit    Mode = "internal-container-init"
-	ModeQwenInit         Mode = "internal-qwen-init"
 )
 
 // Localnet lists explicitly allowed TCP/UDP host:port destinations.
@@ -310,7 +279,7 @@ func parseArgs(arguments []string) (Args, error) {
 	}
 
 	switch result.Mode {
-	case ModeQwen, ModeHealthCheck, ModeHealthCheckProbe, ModeHelp:
+	case ModeQwen, ModeHealthCheck, ModeHelp:
 	default:
 		return Args{}, fmt.Errorf("unknown launcher command %q", result.Mode)
 	}
@@ -335,20 +304,13 @@ func parseArgs(arguments []string) (Args, error) {
 		if len(positionals) != 0 {
 			return Args{}, fmt.Errorf("health-check accepts no positional arguments")
 		}
-	case ModeHealthCheckProbe:
-		if len(positionals) != 2 {
-			return Args{}, fmt.Errorf("%s requires HOST_CANARY and QWEN_ENTRY_POINT", result.Mode)
-		}
-		if !filepath.IsLocal(positionals[1]) {
-			return Args{}, fmt.Errorf("Qwen entry point %q must be relative to the installation directory", positionals[1])
-		}
 	case ModeHelp:
 		if len(positionals) > 1 {
 			return Args{}, fmt.Errorf("help accepts at most one command")
 		}
 		if len(positionals) == 1 {
 			switch Mode(positionals[0]) {
-			case ModeQwen, ModeHealthCheck, ModeHealthCheckProbe, ModeHelp:
+			case ModeQwen, ModeHealthCheck, ModeHelp:
 			default:
 				return Args{}, fmt.Errorf("unknown help command %q", positionals[0])
 			}
@@ -404,8 +366,6 @@ Check filesystem, privileges, and networking isolation inside a fresh sandbox.
 Verify Node.js and installation/execution of the selected Qwen version.
 Use -h or --help after health-check to show this help.
 `
-		case ModeHealthCheckProbe:
-			text = "Usage: qwen-box internal-health-check-probe HOST_CANARY QWEN_ENTRY_POINT\n"
 		}
 	}
 	if _, err := fmt.Fprint(output, text); err != nil {

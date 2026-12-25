@@ -29,19 +29,8 @@ func containerInitMount() (tools.Mount, error) {
 	return tools.Mount{Host: launcher}, nil
 }
 
-// containerInitCommand runs the mounted launcher as PID 1 with the workload as its child.
-func containerInitCommand(mode Mode, workload []string) []string {
-	return append([]string{sandboxLauncherPath.String(), string(mode)}, workload...)
-}
-
 // runContainerInit forwards signals, reaps orphaned children, and returns the workload's exit status.
-func runContainerInit(ctx context.Context, mode Mode, workload []string) (int, error) {
-	if os.Getpid() != 1 {
-		return 0, fmt.Errorf("%s requires PID 1", mode)
-	}
-	if len(workload) == 0 {
-		return 0, fmt.Errorf("%s requires a workload command", mode)
-	}
+func runContainerInit(ctx context.Context, workload []string) (int, error) {
 	// Subscribe before starting the child so an early exit still triggers a reap.
 	childSignals := make(chan os.Signal, 1)
 	signal.Notify(childSignals, syscall.SIGCHLD)
@@ -50,16 +39,6 @@ func runContainerInit(ctx context.Context, mode Mode, workload []string) (int, e
 	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT,
 		syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH, syscall.SIGTSTP, syscall.SIGCONT)
 	defer signal.Stop(signals)
-
-	if mode == ModeQwenInit {
-		home, err := utils.UserHomeDir()
-		if err != nil {
-			return 0, err
-		}
-		if err := prepareQwenState(home); err != nil {
-			return 0, err
-		}
-	}
 
 	cmd := exec.CommandContext(ctx, workload[0], workload[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr

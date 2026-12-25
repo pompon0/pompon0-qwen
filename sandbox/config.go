@@ -24,6 +24,7 @@ type Config struct {
 	Firewall    firewall.Firewall
 	EtcHosts    map[tcp.Host][]netip.Addr     // Resolved endpoints for the sandbox hosts file.
 	ExtraMounts map[utils.AbsPath]tools.Mount // Additional bind mounts keyed by container path.
+	ExtraFiles  []*os.File                    // Caller-owned files inherited by the container starting at FD 3.
 }
 
 // mounts builds the bind mount table, rejects duplicate destinations, and prepares
@@ -113,7 +114,7 @@ func (c *Config) Environment() map[string]string {
 	if !ok {
 		term = "xterm-256color"
 	}
-	env := map[string]string{
+	return map[string]string{
 		"HOME":    c.Host.Home().String(),
 		"USER":    "qwen",
 		"LOGNAME": "qwen",
@@ -122,10 +123,4 @@ func (c *Config) Environment() map[string]string {
 		"TERM":    term,
 		"TMPDIR":  "/tmp",
 	}
-	for _, name := range []string{"OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_MODEL"} {
-		if value, ok := os.LookupEnv(name); ok {
-			env[name] = value
-		}
-	}
-	return env
 }

@@ -53,6 +53,7 @@ func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[
 		WorkingDirectory: config.Host.WD(),
 		Environment:      config.Environment(),
 		Mounts:           mounts,
+		ExtraFiles:       config.ExtraFiles,
 		NetNS:            netns,
 	}
 	return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {

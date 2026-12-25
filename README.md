@@ -257,10 +257,12 @@ permissions alone would not make those paths writable. These tmpfs filesystems
 are separate from the launcher's `/tmp/qwen-box-run-*` directory and
 disappear when the container is removed.
 
-The outer launcher forwards the original arguments to `internal-sandbox`,
-which starts in a child user namespace. The supervisor parses the arguments,
-resolves endpoints, and prepares Qwen and the root filesystem while using the
-host network. It reads the caller’s UID and GID from its namespace mappings.
+The outer launcher sends its UID, GID, and original arguments to the
+supervisor in a JSON request on FD 3. The supervisor starts in a child user
+namespace, parses the arguments, resolves endpoints, and prepares Qwen and the
+root filesystem while using the host network. Crun preserves FD 3 for the
+container's init request, so standard input and the terminal remain available
+to the workload. Both processes use the same `internal` entry point.
 Files it creates are owned by the caller on the host. The supervisor holds an
 open descriptor for the sandbox network namespace and
 keeps the thread that created it alive until the supervisor exits so pasta can

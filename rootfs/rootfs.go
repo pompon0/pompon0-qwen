@@ -22,8 +22,8 @@ var templates embed.FS
 type Params struct {
 	Root  utils.AbsPath
 	Home  utils.AbsPath
-	UID   int
-	GID   int
+	UID   uint32
+	GID   uint32
 	Hosts map[tcp.Host][]netip.Addr
 }
 

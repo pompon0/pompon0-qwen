@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -55,6 +56,7 @@ type ContainerConfig struct {
 	WorkingDirectory utils.AbsPath
 	Environment      map[string]string
 	Mounts           map[utils.AbsPath]Mount // Keyed by container destination.
+	ExtraFiles       []*os.File              // Caller-owned files inherited by the container starting at FD 3.
 }
 
 // Run starts the workload in the configured network namespace and waits for cleanup.
@@ -105,7 +107,13 @@ func (c Crun) Run(ctx context.Context, config ContainerConfig, cmd []string, std
 		return fmt.Errorf("WriteFile(OCI config): %w", err)
 	}
 
-	process := c.command(ctx, directory, "run", "--bundle", directory.String(), string(config.Name))
+	runArgs := []string{"run", "--bundle", directory.String()}
+	if len(config.ExtraFiles) != 0 {
+		// Pass configuration separately from the workload's streams and terminal.
+		runArgs = append(runArgs, "--preserve-fds", strconv.Itoa(len(config.ExtraFiles)))
+	}
+	process := c.command(ctx, directory, append(runArgs, string(config.Name))...)
+	process.ExtraFiles = config.ExtraFiles
 	if attached {
 		process.Stdin, process.Stdout, process.Stderr = streams.Stdin, streams.Stdout, streams.Stderr
 	}
@@ -153,7 +161,10 @@ func (c Crun) remove(ctx context.Context, directory utils.AbsPath, name Containe
 
 // spec builds the OCI configuration for the generated root filesystem.
 func (config ContainerConfig) spec(cmd []string, terminal bool) (specs.Spec, error) {
-	uid, gid := uint32(config.User.UID), uint32(config.User.GID)
+	if err := config.User.Verify(); err != nil {
+		return specs.Spec{}, fmt.Errorf("Verify(container user): %w", err)
+	}
+	uid, gid := config.User.UID, config.User.GID
 	process := &specs.Process{
 		Terminal:        terminal,
 		User:            specs.User{UID: uid, GID: gid, Umask: new(uint32(0o077))},

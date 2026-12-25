@@ -12,11 +12,11 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/sys/unix"
 )
 
@@ -144,13 +144,12 @@ func verifyCapabilities() error {
 
 // probeNSCreation starts a probe in new user and network namespaces with a single UID and GID mapping.
 func probeNSCreation(ctx context.Context) error {
-	cmd := exec.CommandContext(ctx, "/usr/bin/true")
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Cloneflags:                 unix.CLONE_NEWUSER | unix.CLONE_NEWNET,
-		UidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
-		GidMappings:                []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
-		GidMappingsEnableSetgroups: false,
+	attrs, err := rootNamespaceAttrs(ns.GetUser(), unix.CLONE_NEWUSER|unix.CLONE_NEWNET)
+	if err != nil {
+		return err
 	}
+	cmd := exec.CommandContext(ctx, "/usr/bin/true")
+	cmd.SysProcAttr = attrs
 	return cmd.Run()
 }
 
