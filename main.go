@@ -164,7 +164,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		}
 		defer input.Close()
 		mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]tools.Mount{
-			qwenInstallPath:     {Host: installation.Directory},
+			qwenInstallPath:     {Host: utils.Some(installation.Directory)},
 			sandboxLauncherPath: initMount,
 		})
 		if err != nil {

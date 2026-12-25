@@ -26,7 +26,7 @@ func containerInitMount() (tools.Mount, error) {
 	if err != nil {
 		return tools.Mount{}, fmt.Errorf("NewAbsPath(launcher): %w", err)
 	}
-	return tools.Mount{Host: launcher}, nil
+	return tools.Mount{Host: utils.Some(launcher)}, nil
 }
 
 // runContainerInit forwards signals, reaps orphaned children, and returns the workload's exit status.

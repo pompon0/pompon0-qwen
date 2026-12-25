@@ -133,7 +133,7 @@ func TestCrunIntegration(t *testing.T) {
 			}
 			defer input.Close()
 			mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]tools.Mount{
-				qwenInstallPath:     {Host: installation},
+				qwenInstallPath:     {Host: utils.Some(installation)},
 				sandboxLauncherPath: initMount,
 			})
 			if err != nil {
@@ -184,7 +184,7 @@ func TestCrunIntegration(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			sandboxHome := mounts[config.Home].Host
+			sandboxHome := mounts[config.Home].Host.OrPanic("missing sandbox home host path")
 			for _, name := range []string{"settings.json", ".env"} {
 				if data, err := os.ReadFile(sandboxHome.Join(".qwen").Join(name).String()); err != nil || string(data) != "sandbox data" {
 					t.Fatalf("Qwen configuration %s did not persist: %q, %v", name, data, err)

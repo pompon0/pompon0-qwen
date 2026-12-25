@@ -14,54 +14,50 @@ import (
 
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
 )
 
 //go:embed all:data
 var templates embed.FS
 
-// Params supplies the destination root and values for the embedded templates.
+// Params supplies values for the embedded templates.
 type Params struct {
-	Root  utils.AbsPath
-	Home  utils.AbsPath
-	UID   uint32
-	GID   uint32
+	Home  utils.AbsPath // Home path rendered in /etc/passwd.
+	User  ns.User
 	Hosts map[tcp.Host][]netip.Addr
 }
 
-// Generate assembles a rootfs skeleton and returns its static bind mounts.
-// It creates empty directories and symlinks from .empty and .symlink markers
-// and renders .tmpl files under Root with the suffix removed.
-// crun overlays writable tmpfs mounts on /tmp and /run.
+// Generate describes the rootfs and its static bind mounts.
+// It collects directories and symlinks from .empty and .symlink markers
+// and renders .tmpl files into inline files with the suffix removed.
 func (p Params) Generate() (map[utils.AbsPath]tools.Mount, error) {
-	// Executables and libraries come from read-only host mounts. Writes to the
-	// project, cache, and shared Qwen state persist.
-	if _, err := p.Root.Join(p.Home.String()).MkdirAll(0o700); err != nil {
-		return nil, fmt.Errorf("MkdirAll(%s): %w", p.Home, err)
-	}
 	data, err := fs.Sub(templates, "data")
 	if err != nil {
 		return nil, fmt.Errorf("Sub(data): %w", err)
 	}
 	mounts := make(map[utils.AbsPath]tools.Mount)
+	add := func(target utils.AbsPath, mount tools.Mount) error {
+		if _, exists := mounts[target]; exists {
+			return fmt.Errorf("duplicate mount destination %q", target)
+		}
+		mounts[target] = mount
+		return nil
+	}
 	err = fs.WalkDir(data, ".", func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return fmt.Errorf("WalkDir(%s): %w", name, err)
 		}
-		if entry.IsDir() {
-			destination := p.Root.Join(name)
-			if _, err := destination.MkdirAll(0o700); err != nil {
-				return fmt.Errorf("MkdirAll(%s): %w", destination, err)
-			}
+		if name == "." {
 			return nil
 		}
+		if entry.IsDir() {
+			return add(utils.AbsPath("/"+name), tools.Mount{})
+		}
 		extension := path.Ext(name)
+		target := utils.AbsPath("/" + strings.TrimSuffix(name, extension))
 		if extension == ".empty" {
-			directory := p.Root.Join(strings.TrimSuffix(name, extension))
-			if _, err := directory.MkdirAll(0o700); err != nil {
-				return fmt.Errorf("MkdirAll(%s): %w", directory, err)
-			}
-			return nil
+			return add(target, tools.Mount{})
 		}
 		source, err := fs.ReadFile(data, name)
 		if err != nil {
@@ -69,7 +65,6 @@ func (p Params) Generate() (map[utils.AbsPath]tools.Mount, error) {
 		}
 		switch extension {
 		case ".read", ".write":
-			target := utils.AbsPath("/" + strings.TrimSuffix(name, extension))
 			// Optional markers share the host CA trust material when present.
 			// The other /etc inputs are generated to avoid exposing host configuration.
 			switch strings.TrimSpace(string(source)) {
@@ -83,17 +78,10 @@ func (p Params) Generate() (map[utils.AbsPath]tools.Mount, error) {
 			default:
 				return fmt.Errorf("invalid mount marker %q", name)
 			}
-			if _, exists := mounts[target]; exists {
-				return fmt.Errorf("duplicate mount destination %q", target)
-			}
-			mounts[target] = tools.Mount{Host: target, Writable: extension == ".write"}
-			return nil
+			return add(target, tools.Mount{Host: utils.Some(target), Writable: extension == ".write"})
 		case ".symlink":
-			link := p.Root.Join(strings.TrimSuffix(name, extension))
-			if err := os.Symlink(strings.TrimSpace(string(source)), link.String()); err != nil {
-				return fmt.Errorf("Symlink(%s): %w", link, err)
-			}
-			return nil
+			linkTarget := utils.AbsPath(strings.TrimSpace(string(source)))
+			return add(target, tools.Mount{Symlink: utils.Some(linkTarget)})
 		}
 		tmpl, err := template.New(name).Parse(string(source))
 		if err != nil {
@@ -103,11 +91,7 @@ func (p Params) Generate() (map[utils.AbsPath]tools.Mount, error) {
 		if err := tmpl.Execute(&content, p); err != nil {
 			return fmt.Errorf("Execute(%s): %w", name, err)
 		}
-		destination := p.Root.Join(strings.TrimSuffix(name, ".tmpl"))
-		if err := os.WriteFile(destination.String(), content.Bytes(), 0o600); err != nil {
-			return fmt.Errorf("WriteFile(%s): %w", destination, err)
-		}
-		return nil
+		return add(utils.AbsPath("/"+strings.TrimSuffix(name, ".tmpl")), tools.Mount{File: utils.Some(content.Bytes())})
 	})
 	if err != nil {
 		return nil, err

@@ -88,10 +88,13 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 	if _, err := workspace.MkdirAll(0o700); err != nil {
 		t.Fatal(err)
 	}
-	params := rootfs.Params{Root: directory.Join("rootfs"), Home: "/workspace", UID: user.UID, GID: user.GID}
-	if _, err := params.Generate(); err != nil {
+	params := rootfs.Params{Home: "/workspace", User: user}
+	mounts, err := params.Generate()
+	if err != nil {
 		t.Fatal(err)
 	}
+	// These runtime tests exercise crun without starting pasta.
+	delete(mounts, "/dev/net/tun")
 	namespace, err := ns.NewNetNS()
 	if err != nil {
 		t.Fatal(err)
@@ -114,19 +117,16 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 		t.Fatal(err)
 	}
 	crun := tools.Crun{Executable: runtime}
+	mounts[sandboxLauncherPath] = tools.Mount{Host: utils.Some(launcher)}
+	mounts["/workspace"] = tools.Mount{Host: utils.Some(workspace), Writable: true}
 	return crun, tools.ContainerConfig{
 		Name:             tools.ContainerName("qwen-crun-test-" + strings.ToLower(rand.Text())),
 		User:             user,
 		NetNS:            namespace,
-		RootFS:           params.Root,
+		Mounts:           mounts,
 		WorkingDirectory: "/workspace",
 		Environment: map[string]string{
 			"PATH": "/usr/bin", "EXPECTED_UID": fmt.Sprint(user.UID), "EXPECTED_GID": fmt.Sprint(user.GID), "EXPECTED_NETNS": netns, "SETUP_FILTERS": setupFilters,
-		},
-		Mounts: map[utils.AbsPath]tools.Mount{
-			sandboxLauncherPath: {Host: launcher},
-			"/usr":              {Host: "/usr"},
-			"/workspace":        {Host: workspace, Writable: true},
 		},
 	}, true
 }
@@ -207,20 +207,23 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 	if !ready {
 		return
 	}
-	workspace := config.Mounts["/workspace"].Host
+	workspace := config.Mounts["/workspace"].Host.OrPanic("missing workspace host path")
 	private := workspace.Join(".git")
 	if _, err := private.MkdirAll(0o700); err != nil {
 		t.Fatal(err)
 	}
-	config.Mounts["/workspace/.git"] = tools.Mount{Host: private}
-	config.Mounts["/opt/mount-probe"] = tools.Mount{Host: private}
+	config.Mounts["/workspace/.git"] = tools.Mount{Host: utils.Some(private)}
+	config.Mounts["/opt/mount-probe"] = tools.Mount{Host: utils.Some(private)}
 	config.Environment["HOME"] = "/workspace"
 	hostConfig := testTempDir(t).Join("host, config")
 	if err := os.WriteFile(hostConfig.String(), []byte("read-only configuration"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	config.Mounts["/workspace/overlay"] = tools.Mount{Host: hostConfig}
-	config.Mounts["/dev/net/probe"] = tools.Mount{Host: "/dev/null", Writable: true}
+	config.Mounts["/workspace/overlay"] = tools.Mount{Host: utils.Some(hostConfig)}
+	config.Mounts["/workspace/inline"] = tools.Mount{File: utils.Some([]byte("inline configuration"))}
+	config.Mounts["/workspace/empty"] = tools.Mount{File: utils.Some([]byte{}), Writable: true}
+	config.Mounts["/etc/writable"] = tools.Mount{File: utils.Some([]byte("generated")), Writable: true}
+	config.Mounts["/dev/net/probe"] = tools.Mount{Host: utils.Some[utils.AbsPath]("/dev/null"), Writable: true}
 
 	newStream := func(name string) *os.File {
 		t.Helper()
@@ -241,6 +244,7 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 	cmd := []string{"/bin/bash", "-ec", `
 [[ $(id -u) == "$EXPECTED_UID" && $(id -g) == "$EXPECTED_GID" ]]
 [[ $(readlink /proc/self/ns/net) == "$EXPECTED_NETNS" ]]
+[[ -d /sys/devices ]]
 [[ $PPID == 1 ]]
 grep -zFxq internal /proc/1/cmdline
 [[ -d "$HOME/.qwen" ]]
@@ -253,11 +257,20 @@ grep -q $'^Seccomp:\t2$' /proc/self/status
 [[ $(grep -c $'^Cap[[:alpha:]]\{3\}:\t0000000000000000$' /proc/self/status) == 5 ]]
 unshare --user --map-current-user --net true
 [[ $PWD == /workspace && $(cat overlay) == "read-only configuration" ]]
+[[ $(cat inline) == "inline configuration" && -f empty && ! -s empty ]]
+printf writable > empty
+[[ $(cat empty) == writable ]]
+[[ -f /etc/hosts && -f /etc/hostname && -f /etc/passwd && -f /etc/group && -f /etc/resolv.conf ]]
+[[ $(cat /etc/writable) == generated ]]
+printf updated > /etc/writable
+[[ $(cat /etc/writable) == updated ]]
 [[ -d /opt/mount-probe ]]
 [[ -c /dev/net/probe ]]
 printf probe > /dev/net/probe
 if touch /etc/write-probe 2>/dev/null || touch /workspace/.git/write-probe 2>/dev/null; then exit 1; fi
+if (printf probe > /etc/hosts) 2>/dev/null; then exit 1; fi
 if (printf probe > overlay) 2>/dev/null; then exit 1; fi
+if (printf probe > inline) 2>/dev/null; then exit 1; fi
 touch /tmp/write-probe /run/write-probe /dev/shm/write-probe /workspace/result
 read -r line
 printf '%s' "$line"
@@ -304,7 +317,7 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			config := config
 			config.Name += tools.ContainerName("-" + strconv.Itoa(len(test.prefix)))
-			ready := config.Mounts["/workspace"].Host.Join("ready")
+			ready := config.Mounts["/workspace"].Host.OrPanic("missing workspace host path").Join("ready")
 			t.Cleanup(func() { _ = os.Remove(ready.String()) })
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -338,6 +351,9 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 					}
 					pid = state.PID
 					bundle = filepath.Dir(filepath.Dir(filepath.Dir(paths[0])))
+					if _, err := os.Stat(filepath.Join(bundle, "rootfs", "etc", "hosts")); err != nil {
+						return fmt.Errorf("Stat(bundle rootfs/etc/hosts): %w", err)
+					}
 					cancel()
 					return nil
 				})
@@ -410,7 +426,7 @@ printf '%s' "$line" > result
 	if err := crun.Run(ctx, config, containerInitCommand(), stdio); err != nil {
 		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(config.Mounts["/workspace"].Host.Join("result").String()); err != nil || string(data) != "interactive input" {
+	if data, err := os.ReadFile(config.Mounts["/workspace"].Host.OrPanic("missing workspace host path").Join("result").String()); err != nil || string(data) != "interactive input" {
 		t.Fatalf("interactive input = %q, %v", data, err)
 	}
 }

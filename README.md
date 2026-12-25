@@ -129,11 +129,12 @@ host home path.
 - `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount.
 - Launcher executable → `/opt/qwen-box`: read-only launcher and health-check.
 - Selected host npm cache entry → `/opt/qwen-code`: read-only package and dependencies.
-- `/tmp/qwen-box-run-*/rootfs/` → `/`: a read-only skeleton for one launch.
+- `/tmp/qwen-box-crun-*/rootfs/` → `/`: a read-only skeleton in the OCI bundle.
 - Fresh tmpfs mounts → `/tmp` and `/run`: writable temporary storage,
   discarded with the container.
-- The launcher removes `/tmp/qwen-box-run-*` on normal exit, errors, or
-  handled cancellation. A crash or `SIGKILL` can leave it behind.
+- The launcher removes the OCI bundle on exit, errors, or handled
+  cancellation after the container is removed. A crash or `SIGKILL` can
+  leave the bundle behind.
 
 ### Model configuration example
 
@@ -251,17 +252,17 @@ The passwd entry and `HOME` use the resolved host home path. `/bin`, `/sbin`,
 certificate directories are also mounted read-only.
 
 In `sandbox/rootfs/data/`, `*.empty` creates an empty directory, `*.symlink`
-stores a symlink target, and `*.read` and `*.write` declare same-path host bind
+stores an absolute symlink target, and `*.read` and `*.write` declare same-path host bind
 mounts with read-only or read-write access. A mount marker containing
 `optional` is used only when its host path exists.
-The generator renders `*.tmpl` files to the same path without the suffix.
+The generator renders `*.tmpl` files into the rootfs at their template paths
+without the suffix. The rootfs is read-only. Files that need write access or
+sit under another mount get their own bind mounts.
 
-crun mounts fresh writable tmpfs filesystems over `/tmp` and `/run` with
-`nosuid,nodev`. These hide the corresponding skeleton directories and do not
-expose the host's temporary files. The root filesystem is read-only, so directory
-permissions alone would not make those paths writable. These tmpfs filesystems
-are separate from the launcher's `/tmp/qwen-box-run-*` directory and
-disappear when the container is removed.
+crun creates the mount points for `/proc`, `/sys`, `/dev`, `/tmp`, and `/run`
+from the OCI configuration. It mounts fresh writable tmpfs filesystems at
+`/tmp` and `/run` with `nosuid,nodev`. Those filesystems disappear when the
+container is removed.
 
 The outer launcher sends its UID, GID, and original arguments to the
 supervisor in a JSON request on FD 3. The supervisor starts in a child user

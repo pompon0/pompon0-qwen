@@ -20,16 +20,16 @@ func testTempDir(t *testing.T) utils.AbsPath {
 
 func TestSandboxMounts(t *testing.T) {
 	target := testTempDir(t).Join("extra")
-	extra := tools.Mount{Host: testTempDir(t)}
+	extra := tools.Mount{Host: utils.Some(testTempDir(t))}
 	config := &Config{
 		ExtraMounts: map[utils.AbsPath]tools.Mount{target: extra},
 	}
-	static := map[utils.AbsPath]tools.Mount{"/usr": {Host: "/usr"}}
+	static := map[utils.AbsPath]tools.Mount{"/usr": {Host: utils.Some[utils.AbsPath]("/usr")}}
 	mounts, err := config.mounts(static)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := mounts[target]; !ok || got != extra {
+	if got, ok := mounts[target]; !ok || got.Host != extra.Host || got.Writable != extra.Writable || got.File.IsPresent() || got.Symlink.IsPresent() {
 		t.Fatalf("extra mount at %q = %+v, want %+v", target, got, extra)
 	}
 	config.ExtraMounts["/usr/"] = extra

@@ -34,9 +34,9 @@ func workspaceMounts(config *host.Config, extra map[utils.AbsPath]tools.Mount) (
 	// A bind mount also supports the .git file used by worktrees/submodules.
 	gitPath := config.ProjectGit()
 	mounts := map[utils.AbsPath]tools.Mount{
-		home:    {Host: resolvedHome, Writable: true},
-		project: {Host: project, Writable: true},
-		gitPath: {Host: gitPath},
+		home:    {Host: utils.Some(resolvedHome), Writable: true},
+		project: {Host: utils.Some(project), Writable: true},
+		gitPath: {Host: utils.Some(gitPath)},
 	}
 	for target, mount := range extra {
 		if _, exists := mounts[target]; exists {

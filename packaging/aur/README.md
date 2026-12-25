@@ -28,8 +28,8 @@ Runtime mounting structure:
 - Host `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount.
 - Launcher executable → sandbox `/opt/qwen-box`: read-only launcher and health-check.
 - Selected host npm cache entry → sandbox `/opt/qwen-code`: read-only package and dependencies.
-- `/tmp/qwen-box-run-*/rootfs/` → sandbox `/`: a temporary skeleton passed
-  to crun through the generated OCI bundle.
+- `/tmp/qwen-box-crun-*/rootfs/` → sandbox `/`: a temporary skeleton
+  created in the generated OCI bundle.
 - Fresh tmpfs mounts → sandbox `/tmp` and `/run`: writable temporary files.
 - Manual Qwen sessions and ordinary host caches are not mounted. Shared state
   and caches persist; temporary mounts and skeletons are removed after the run.
