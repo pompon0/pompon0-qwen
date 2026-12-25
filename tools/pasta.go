@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 )
 
@@ -27,12 +28,12 @@ var pastaNetworks = [...]struct {
 // Pasta connects the prepared sandbox TAP to sockets in the caller's network namespace.
 type Pasta struct {
 	executable       utils.AbsPath
-	networkNamespace utils.AbsPath
+	networkNamespace ns.NetNS
 	ready            utils.Once
 }
 
 // NewPasta prepares a relay for a single run against the target network namespace.
-func NewPasta(executable, networkNamespace utils.AbsPath) *Pasta {
+func NewPasta(executable utils.AbsPath, networkNamespace ns.NetNS) *Pasta {
 	return &Pasta{executable: executable, networkNamespace: networkNamespace, ready: utils.NewOnce()}
 }
 
@@ -101,11 +102,11 @@ func (p *Pasta) Run(ctx context.Context) (err error) {
 				return fmt.Errorf("wait for pasta readiness: %w", err)
 			}
 		}
-		if err := probePastaTAP(startup, p.networkNamespace); err != nil {
+		if err := p.probePastaTAPConfig(startup); err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return fmt.Errorf("probePastaTAP(%s): %w", p.networkNamespace, err)
+			return fmt.Errorf("probePastaTAP(%s): %w", p.networkNamespace.Path(), err)
 		}
 		p.ready.Send()
 		<-ctx.Done()
@@ -120,11 +121,14 @@ func (p *Pasta) Run(ctx context.Context) (err error) {
 
 func (p *Pasta) command(ctx context.Context, pidFile utils.AbsPath) *exec.Cmd {
 	ipv4, ipv6 := pastaNetworks[0], pastaNetworks[1]
-	return exec.CommandContext(ctx, p.executable.String(),
-		"--foreground", "--quiet", "--netns-only", "--netns", p.networkNamespace.String(), "--no-netns-quit",
+	cmd := exec.CommandContext(ctx, p.executable.String(),
+		"--foreground", "--quiet", "--netns-only", "--netns", p.networkNamespace.Path().String(), "--no-netns-quit",
 		"--runas", "0:0", "--pid", pidFile.String(), "--config-net", "--ns-ifname", pastaTAP,
 		// Distinct guest addresses keep explicitly allowed local endpoints reachable.
 		"-a", ipv4.address.Addr().String(), "-n", strconv.Itoa(ipv4.address.Bits()), "-g", ipv4.gateway.String(),
 		"-a", ipv6.address.Addr().String(), "-g", ipv6.gateway.String(), "--no-map-gw",
 		"--dns", "none", "--search", "none", "-t", "none", "-u", "none", "-T", "none", "-U", "none")
+	// pasta selects its mode from argv[0], even when the executable resolves to passt.
+	cmd.Args[0] = "pasta"
+	return cmd
 }

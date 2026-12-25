@@ -2,12 +2,24 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"os/exec"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/pompon0/pompon0-qwen/tools"
+	"github.com/pompon0/pompon0-qwen/utils"
 )
+
+func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
+	processErr := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 23").Run()
+	err := errors.Join(processErr, errors.New("cleanup failed"))
+	if code, ok := exitCode(err); !ok || code != 23 {
+		t.Fatalf("exitCode(%v) = %d, %t, want 23, true", err, code, ok)
+	}
+}
 
 func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
 	for _, test := range []struct {
@@ -40,7 +52,7 @@ func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
 }
 
 func TestRejectInvalidLauncherModes(t *testing.T) {
-	for _, args := range [][]string{{""}, {"shell"}, {"invalid"}, {"health-check", "extra"}, {string(ModeHealthCheckProbe)}} {
+	for _, args := range [][]string{{""}, {"shell"}, {"invalid"}, {"health-check", "extra"}, {internalCommand}} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("accepted %v", args)
 		}
@@ -112,7 +124,7 @@ func TestLauncherHelp(t *testing.T) {
 	if err := printHelp(&output, args.Arguments); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(output.String(), "internal-") || strings.Contains(output.String(), string(ModeHealthCheckProbe)) {
+	if strings.Contains(output.String(), internalCommand) {
 		t.Fatal("private protocol flags exposed in help")
 	}
 	for _, name := range []string{"qwen", "health-check", "help", "--qwen-version", "--localnet"} {
@@ -173,38 +185,65 @@ func TestRejectInvalidQwenVersions(t *testing.T) {
 	}
 }
 
-func TestHealthCheckProbeParsesFlags(t *testing.T) {
-	if _, err := parseArgs([]string{string(ModeHealthCheckProbe), "--unknown"}); err == nil || !strings.Contains(err.Error(), "unknown flag") {
-		t.Fatalf("unknown probe flag was not rejected: %v", err)
-	}
-	args, err := parseArgs([]string{string(ModeHealthCheckProbe), "--help"})
-	if err != nil || args.Mode != ModeHelp || !slices.Equal(args.Arguments, []string{string(ModeHealthCheckProbe)}) {
-		t.Fatalf("probe help failed: %+v, %v", args, err)
-	}
-	const entryPoint = "node_modules/.bin/qwen"
-	args, err = parseArgs([]string{string(ModeHealthCheckProbe), "--qwen-version", "0.26.1", "/host/canary", entryPoint})
-	if err != nil || args.Mode != ModeHealthCheckProbe || args.Version != "0.26.1" || !slices.Equal(args.Arguments, []string{"/host/canary", entryPoint}) {
-		t.Fatalf("probe dispatch: %+v, %v", args, err)
-	}
-	for _, path := range []string{"/absolute/qwen", "../outside/qwen"} {
-		if _, err := parseArgs([]string{string(ModeHealthCheckProbe), "/host/canary", path}); err == nil {
-			t.Errorf("accepted entry point outside the installation directory: %q", path)
+func TestCmdHealthCheckRejectsInvalidPaths(t *testing.T) {
+	for _, request := range []cmdHealthCheck{
+		{Canary: "relative-canary", EntryPoint: "bin/qwen"},
+		{Canary: "/host/canary", EntryPoint: "/absolute/qwen"},
+		{Canary: "/host/canary", EntryPoint: "../outside/qwen"},
+	} {
+		if err := request.Verify(); err == nil {
+			t.Errorf("Verify(%+v) accepted an invalid path", request)
 		}
 	}
 }
 
-func TestFirewallSetupParsing(t *testing.T) {
-	args, err := parseArgs([]string{string(ModeNetworkSetup)})
-	if err != nil || args.Mode != ModeNetworkSetup {
-		t.Fatalf("firewall setup dispatch: %+v, %v", args, err)
-	}
-	for _, arguments := range [][]string{
-		{string(ModeNetworkSetup), "0"},
-		{string(ModeNetworkSetup), "extra"},
-		{string(ModeNetworkSetup), "--", "extra"},
+func TestCmdInternalVerify(t *testing.T) {
+	launcher := utils.Some(cmdLauncher{})
+	workload := utils.Some([]commandArg{"/bin/true"})
+	probe := utils.Some(cmdHealthCheck{Canary: "/tmp/host-canary", EntryPoint: "bin/qwen"})
+	for _, test := range []struct {
+		name    string
+		request cmdInternal
+		valid   bool
+	}{
+		{"launcher", cmdInternal{Launcher: launcher}, true},
+		{"workload", cmdInternal{Container: utils.Some(cmdContainer{Workload: workload})}, true},
+		{"health check", cmdInternal{Container: utils.Some(cmdContainer{HealthCheck: probe})}, true},
+		{"no payload", cmdInternal{}, false},
+		{"both payloads", cmdInternal{Launcher: launcher, Container: utils.Some(cmdContainer{Workload: workload})}, false},
+		{"no action", cmdInternal{Container: utils.Some(cmdContainer{})}, false},
+		{"both actions", cmdInternal{Container: utils.Some(cmdContainer{Workload: workload, HealthCheck: probe})}, false},
+		{"empty workload", cmdInternal{Container: utils.Some(cmdContainer{Workload: utils.Some([]commandArg{})})}, false},
+		{"invalid workload argument", cmdInternal{Container: utils.Some(cmdContainer{Workload: utils.Some([]commandArg{"/bin/true", "a\x00b"})})}, false},
 	} {
-		if _, err := parseArgs(arguments); err == nil {
-			t.Fatalf("accepted invalid setup arguments: %v", arguments)
+		t.Run(test.name, func(t *testing.T) {
+			if err := test.request.Verify(); (err == nil) != test.valid {
+				t.Fatalf("Verify() = %v, want valid=%t", err, test.valid)
+			}
+		})
+	}
+}
+
+func TestSandboxSupervisorParsesArguments(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want string
+		fail bool
+	}{
+		{args: []string{"help", "health-check"}, want: "Usage: qwen-box [options] health-check"},
+		{args: []string{"--unknown-launcher-option"}, want: "unknown flag: --unknown-launcher-option", fail: true},
+	} {
+		cmd, input, err := sandboxSupervisor(t.Context(), test.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = input.Close() })
+		output, err := cmd.CombinedOutput()
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			t.Skipf("cannot create the setup namespaces: %v", err)
+		}
+		if (err != nil) != test.fail || !strings.Contains(string(output), test.want) {
+			t.Errorf("sandbox arguments %q: %v, output %q, want %q", test.args, err, output, test.want)
 		}
 	}
 }

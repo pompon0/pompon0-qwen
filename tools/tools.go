@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
@@ -25,14 +26,19 @@ func Discover() (Tools, error) {
 		Node:  "/usr/bin/node",
 		NPM:   "/usr/bin/npm",
 	}
-	for _, path := range []utils.AbsPath{t.Crun, t.Pasta, t.Node, t.NPM} {
-		info, err := os.Stat(path.String())
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-			return Tools{}, fmt.Errorf("missing executable %s; see help", path)
+	for _, path := range []*utils.AbsPath{&t.Crun, &t.Pasta, &t.Node, &t.NPM} {
+		resolved, err := utils.NewAbsPath(path.String())
+		if err != nil {
+			return Tools{}, fmt.Errorf("resolve executable %s: %w", *path, err)
 		}
+		info, err := os.Stat(resolved.String())
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			return Tools{}, fmt.Errorf("missing executable %s; see help", resolved)
+		}
+		*path = resolved
 	}
-	if err := unix.Access(seccompProfile.String(), unix.R_OK); err != nil {
-		return Tools{}, fmt.Errorf("Access(%s): %w", seccompProfile, err)
+	if err := unix.Access(crun.SeccompProfile.String(), unix.R_OK); err != nil {
+		return Tools{}, fmt.Errorf("Access(%s): %w", crun.SeccompProfile, err)
 	}
 	return t, nil
 }

@@ -2,60 +2,63 @@ package main
 
 import (
 	"os"
-	"strings"
 	"testing"
+
+	"github.com/pompon0/pompon0-qwen/crun"
+	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
+	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
 
 func TestMinimalRootfs(t *testing.T) {
-	directory := testTempDir(t)
-	if err := writeRunFiles(directory, "/host/home", ModeQwen, nil); err != nil {
+	params := rootfs.Params{Home: "/host/home", User: ns.GetUser()}
+	mounts, err := params.Generate()
+	if err != nil {
 		t.Fatal(err)
 	}
-	root := directory.Join("rootfs")
-	for _, name := range []string{
-		"rootfs/etc/hosts",
-		"rootfs/etc/hostname",
-		"rootfs/etc/passwd",
-		"rootfs/etc/group",
-		"rootfs/etc/resolv.conf",
+	for path, want := range map[utils.AbsPath]crun.Mount{
+		"/usr":         {Host: utils.Some[utils.AbsPath]("/usr")},
+		"/dev/net/tun": {Host: utils.Some[utils.AbsPath]("/dev/net/tun"), Writable: true},
 	} {
-		path := directory.Join(name)
-		if _, err := os.Stat(path.String()); err != nil {
-			t.Fatalf("expected generated file %s: %v", path, err)
+		got, ok := mounts[path]
+		if !ok || got.Host != want.Host || got.Writable != want.Writable || got.File.IsPresent() || got.Symlink.IsPresent() {
+			t.Errorf("mount %s = %+v, want %+v", path, got, want)
 		}
 	}
-	for _, path := range []string{"host/home", "opt/qwen-code"} {
-		if info, err := os.Stat(root.Join(path).String()); err != nil || !info.IsDir() {
-			t.Fatalf("expected mount directory %s inside rootfs: %v", path, err)
+	for _, path := range []utils.AbsPath{"/etc/ssl/certs", "/etc/ca-certificates"} {
+		_, err := os.Stat(path.String())
+		mount, ok := mounts[path]
+		if ok != (err == nil) || (ok && (mount.Host.Or("") != path || mount.Writable || mount.File.IsPresent() || mount.Symlink.IsPresent())) {
+			t.Errorf("optional mount %s = %+v (present=%t), host stat error = %v", path, mount, ok, err)
 		}
 	}
-	if _, err := os.Stat(root.Join("etc/nsswitch.conf").String()); !os.IsNotExist(err) {
-		t.Fatalf("expected the sandbox to use libc's default lookup order: %v", err)
-	}
-	for _, name := range []string{"bin", "lib", "lib64"} {
-		target, err := os.Readlink(root.Join(name).String())
-		if err != nil || !strings.HasPrefix(target, "usr/") {
-			t.Fatalf("%s: %q, %v", name, target, err)
+	for _, path := range []utils.AbsPath{"/etc/hosts", "/etc/hostname", "/etc/passwd", "/etc/group", "/etc/resolv.conf"} {
+		mount, ok := mounts[path]
+		if !ok || !mount.File.IsPresent() || mount.Host.IsPresent() || mount.Symlink.IsPresent() || mount.Writable {
+			t.Errorf("expected a read-only file at %s, got %+v", path, mount)
 		}
 	}
-	entries, err := os.ReadDir(root.Join("usr").String())
-	if err != nil || len(entries) != 0 {
-		t.Fatal("rootfs must not contain an OS installation")
+	if _, ok := mounts["/etc/nsswitch.conf"]; ok {
+		t.Fatal("expected the sandbox to use libc's default lookup order")
 	}
-	if _, err := os.Stat(directory.Join("host-canary").String()); !os.IsNotExist(err) {
-		t.Fatalf("normal launches must not create diagnostic files: %v", err)
+	for name, want := range map[utils.AbsPath]utils.AbsPath{"/bin": "/usr/bin", "/sbin": "/usr/bin", "/lib": "/usr/lib", "/lib64": "/usr/lib"} {
+		entry := mounts[name]
+		if entry.Symlink.Or("") != want || entry.Host.IsPresent() || entry.File.IsPresent() {
+			t.Errorf("expected symlink %s to %q, got %+v", name, want, entry)
+		}
+	}
+	if _, ok := mounts[params.Home]; ok {
+		t.Fatal("the home mount is supplied by the launcher")
 	}
 }
 
 func TestHealthCheckCreatesHostCanary(t *testing.T) {
 	directory := testTempDir(t)
-	if err := writeRunFiles(directory, "/host/home", ModeHealthCheck, nil); err != nil {
+	canary, err := writeHostCanary(directory)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(directory.Join("host-canary").String()); err != nil {
+	if _, err := os.Stat(canary.String()); err != nil {
 		t.Fatalf("diagnostics require a host canary: %v", err)
-	}
-	if _, err := os.Stat(directory.Join("rootfs/host-canary").String()); !os.IsNotExist(err) {
-		t.Fatalf("host canary must stay outside the rootfs: %v", err)
 	}
 }

@@ -18,7 +18,7 @@ Node.js 22 or later and npm. The launcher prepares Qwen Code with npm before
 starting the sandbox. Run as your ordinary user on a Linux kernel with user
 namespaces, nftables, and recursive read-only bind mounts. The launcher maps the
 caller’s UID and GID to 0 in the setup user namespace because crun’s management
-path requires namespace root. `Crun.Run` reports an error for any other effective
+path requires namespace root. `CrunConfig.Run` reports an error for any other effective
 UID. The OCI bundle maps those IDs back to the caller’s original UID and GID in
 the workload namespace, preserving host workspace ownership. Each map uses a
 single UID and GID.
@@ -100,22 +100,15 @@ and forwards its arguments.
 
 ### Qwen configuration
 
-Configure the model and endpoint in your normal host `~/.qwen/settings.json`.
-For OAuth, sign in from inside qwen-box.
+Configure Qwen and sign in from inside qwen-box. The launcher creates
+`~/.cache/qwen-box/.qwen` on the host before starting the container.
 
-- `HOME` keeps the resolved host home path and is backed by
-  `~/.cache/qwen-box`. Sandbox `~/.qwen` lives in that cached home.
-- Existing host `~/.qwen/settings.json`, `.env`, `QWEN.md`, `commands/`, `skills/`,
-  and `rules/` are mounted read-only at the same paths inside sandbox `.qwen`.
-  Edit these inputs on the host. Configuration entries must not be symlinks.
-- Qwen creates its OAuth credentials inside the sandbox when you sign in or
-  authorize an MCP server. Sessions, credentials, and other Qwen state persist in
-  shared launcher state. Manual host Qwen sessions are not mounted.
-- If host configuration is absent, Qwen can create launcher-owned configuration.
-  Qwen settings and credentials never grant local network access; use the explicit
-  launcher `--localnet` flag for firewall exceptions.
-- The host `.qwen` directory must not be a symlink. New launcher state and cache
-  directories use mode 0700; existing directory permissions are unchanged.
+- Sandbox settings, sessions, and credentials persist across launches in the
+  host's `~/.cache/qwen-box/.qwen`. Manual Qwen runs use the host's own
+  `~/.qwen`.
+- Use `--localnet` to allow a model endpoint through the sandbox firewall.
+- The sandbox `.qwen` directory must be a directory. Newly created state and
+  cache directories use mode 0700.
 
 ### Persistent and temporary storage
 
@@ -127,8 +120,6 @@ host home path.
 - Repository's root `.git` → same path: read-only overlay on the project mount.
 - `~/.cache/qwen-box/` → sandbox `HOME`: writable home shared across
   launcher executions and repositories.
-- Selected host `~/.qwen/` configuration entries → the same paths inside
-  sandbox `.qwen`: read-only overlays on the writable launcher state.
 - `/usr` → the same path: read-only host programs and libraries.
 - `/etc/ssl/certs` and `/etc/ca-certificates` → the same paths, when present:
   read-only host CA trust material for TLS verification.
@@ -138,15 +129,16 @@ host home path.
 - `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount.
 - Launcher executable → `/opt/qwen-box`: read-only launcher and health-check.
 - Selected host npm cache entry → `/opt/qwen-code`: read-only package and dependencies.
-- `/tmp/qwen-box-run-*/rootfs/` → `/`: a read-only skeleton for one launch.
+- `/tmp/qwen-box-crun-*/rootfs/` → `/`: a read-only skeleton in the OCI bundle.
 - Fresh tmpfs mounts → `/tmp` and `/run`: writable temporary storage,
   discarded with the container.
-- The launcher removes `/tmp/qwen-box-run-*` on normal exit, errors, or
-  handled cancellation. A crash or `SIGKILL` can leave it behind.
+- The launcher removes the OCI bundle on exit, errors, or handled
+  cancellation after the container is removed. A crash or `SIGKILL` can
+  leave the bundle behind.
 
 ### Model configuration example
 
-Configure an Ollama model in the host's `~/.qwen/settings.json`:
+Configure an Ollama model in the sandbox's `~/.qwen/settings.json`:
 
 ```json
 {
@@ -168,7 +160,7 @@ Configure an Ollama model in the host's `~/.qwen/settings.json`:
 ```
 
 The `ollama` value is a placeholder for a server without authentication. For a
-provider requiring a real API key, Qwen can load it from the host's shared
+provider requiring a real API key, Qwen can load it from the sandbox's
 `~/.qwen/.env` file using the variable named by `envKey`.
 See [Qwen Code authentication](https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/auth.md)
 for provider and credential configuration.
@@ -224,12 +216,12 @@ their equivalents under the well-known NAT64 prefix.
 | `main.go` | CLI entry point, launcher flags, localnet resolution, command validation, help, signals, and exit status |
 | `config.go` | Git repository discovery, state paths, environment |
 | `tools/tools.go` | Host executable discovery |
-| `tools/crun.go` | OCI bundle, crun commands, and private runtime state |
+| `crun/crun.go` | OCI bundle, crun commands, and private runtime state |
 | `tools/pasta.go` | pasta configuration for the launcher-managed network namespace |
 | `tools/npm.go`, `tools/qwen_state.go` | npm installation and Qwen sandbox configuration |
-| `firewall.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
+| `firewall/` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs and workload selection |
-| `filegen/` | Sandbox file generation from embedded templates in `filegen/data/` |
+| `sandbox/rootfs/` | Sandbox file generation from embedded templates in `sandbox/rootfs/data/` |
 | `supervisor.go` | Namespace setup, pasta and crun lifecycle, and cleanup |
 | `check.go` | Native Go sandbox health-check, including Qwen installation and execution |
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |
@@ -259,33 +251,52 @@ The passwd entry and `HOME` use the resolved host home path. `/bin`, `/sbin`,
 `/lib`, and `/lib64` are symlinks into the read-only `/usr` mount. Selected host
 certificate directories are also mounted read-only.
 
-crun mounts fresh writable tmpfs filesystems over `/tmp` and `/run` with
-`nosuid,nodev`. These hide the corresponding skeleton directories and do not
-expose the host's temporary files. The root filesystem is read-only, so directory
-permissions alone would not make those paths writable. These tmpfs filesystems
-are separate from the launcher's `/tmp/qwen-box-run-*` directory and
-disappear when the container is removed.
+In `sandbox/rootfs/data/`, `*.empty` creates an empty directory, `*.symlink`
+stores an absolute symlink target, and `*.read` and `*.write` declare same-path host bind
+mounts with read-only or read-write access. A mount marker containing
+`optional` is used only when its host path exists.
+The generator renders `*.tmpl` files into the rootfs at their template paths
+without the suffix. The rootfs is read-only. Files that need write access or
+sit under another mount get their own bind mounts.
 
-The launcher creates a setup process in a child user namespace. One thread
-creates the sandbox network namespace, stays in it, and installs the nftables
-firewall. The setup process uses another thread to start pasta in the host
-network namespace.
+crun creates the mount points for `/proc`, `/sys`, `/dev`, `/tmp`, and `/run`
+from the OCI configuration. It mounts fresh writable tmpfs filesystems at
+`/tmp` and `/run` with `nosuid,nodev`. Those filesystems disappear when the
+container is removed.
+
+The outer launcher sends its UID, GID, and original arguments to the
+supervisor in a JSON request on FD 3. The supervisor starts in a child user
+namespace, parses the arguments, resolves endpoints, and prepares Qwen and the
+root filesystem while using the host network. Crun preserves FD 3 for the
+container's init request, so standard input and the terminal remain available
+to the workload. Both processes use the same `internal` entry point.
+Files it creates are owned by the caller on the host. The supervisor holds an
+open descriptor for the sandbox network namespace and
+keeps the thread that created it alive until the supervisor exits so pasta can
+open its proc path.
+Short-lived threads open the firewall connection and start crun. The supervisor
+commits the firewall rules through that connection and starts pasta from the
+host network namespace.
 
 | Process or thread | User namespace | Network namespace |
 | --- | --- | --- |
 | Original launcher | Host | Host |
-| Setup thread that installs the firewall and starts crun | Launcher setup | Firewalled sandbox |
+| Supervisor control flow | Launcher setup | Host |
+| Supervisor thread holding the namespace path open | Launcher setup | Firewalled sandbox |
+| Supervisor threads that open the firewall connection and start crun | Launcher setup | Firewalled sandbox |
 | Pasta | Launcher setup | Host |
 | crun runtime | Launcher setup | Firewalled sandbox |
 | Container init and Qwen | Container | Firewalled sandbox |
 
 Pasta opens its outbound sockets in the host network namespace and creates its
-TAP in the firewalled namespace. After pasta writes its PID file, its runner
+TAP in the firewalled namespace identified by the holder thread's proc path.
+After pasta writes its PID file, its runner
 checks the TAP from a separate thread in that namespace. The runner signals
 readiness once the TAP is up and has the expected addresses and default routes
-for the IP families pasta configured. The setup thread then starts crun. The
-setup thread, crun, and Qwen all share the same firewalled
-network namespace. The setup process also enables ping sockets for the workload
+for the IP families pasta configured. The supervisor then starts crun from a
+thread in the firewalled namespace and waits for it from the host network namespace.
+crun and Qwen share the firewalled network namespace.
+The supervisor also enables ping sockets for the workload
 GID when `/proc/sys` is writable. For a nested launch, the outer container
 provides the starting user and network namespaces labeled “Host” in the table.
 
@@ -314,9 +325,9 @@ Remote MCP services have their own scope.
 | Option | Why qwen-box sets it |
 | --- | --- |
 | `--cgroup-manager=disabled` | Starts the container without a delegated cgroup subtree. |
-| `--root <bundle>/state` | Keeps crun state in the runner’s temporary directory, independent of the caller’s runtime environment. |
-| `run --bundle <bundle> <name>` | Starts the workload from the generated OCI configuration and attaches the supplied streams. |
-| `delete --force <name>` | Removes any container state that remains after the runner has reaped crun. |
+| `--root <bundle>/state` | Gives each run its own mode-0700 state directory, independent of the caller’s runtime environment. |
+| `run --bundle <bundle> qwen-box` | Starts the workload from the generated OCI configuration and attaches the supplied streams. The container ID is scoped to the run’s state directory. |
+| `delete --force qwen-box` | Removes any container state that remains after the runner has reaped crun. |
 
 The bundle points to the read-only root filesystem and sets the UID and GID
 mappings, working directory, namespaces, mounts, and security settings described
@@ -330,7 +341,7 @@ The launcher runs pasta separately with these options. [pasta manual](https://ma
 | --- | --- |
 | `--foreground`, `--no-netns-quit` | Let the launcher supervise and stop the pasta process. |
 | `--quiet` | Keeps errors in the pasta log and suppresses routine setup messages. |
-| `--netns-only`, `--netns <path>`, `--config-net` | Attach and configure the TAP in the firewalled namespace shared by the setup thread and Qwen. |
+| `--netns-only`, `--netns <path>`, `--config-net` | Attach and configure the TAP using the namespace holder thread's proc path. |
 | `--ns-ifname qwen-tap` | Gives the TAP a known name for the startup check. |
 | `--runas 0:0` | Keep the caller’s mapped identity in the setup user namespace. |
 | `--pid <pasta-dir>/pasta.pid` | Signals that pasta has initialized and the launcher can check the TAP. |

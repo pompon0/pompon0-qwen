@@ -10,24 +10,27 @@ import (
 	"syscall"
 
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
+	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"golang.org/x/sys/unix"
 )
 
-// containerInitCommand runs the mounted launcher as PID 1 with the workload as its child.
-func containerInitCommand(workload []string) []string {
-	return append([]string{sandboxLauncherPath.String(), string(ModeContainerInit)}, workload...)
+// containerInitMount makes the launcher executable available as the container's init.
+func containerInitMount() (crun.Mount, error) {
+	executable, err := os.Executable()
+	if err != nil {
+		return crun.Mount{}, fmt.Errorf("Executable(): %w", err)
+	}
+	launcher, err := utils.NewAbsPath(executable)
+	if err != nil {
+		return crun.Mount{}, fmt.Errorf("NewAbsPath(launcher): %w", err)
+	}
+	return crun.Mount{Host: utils.Some(launcher)}, nil
 }
 
 // runContainerInit forwards signals, reaps orphaned children, and returns the workload's exit status.
 func runContainerInit(ctx context.Context, workload []string) (int, error) {
-	if os.Getpid() != 1 {
-		return 0, fmt.Errorf("%s requires PID 1", ModeContainerInit)
-	}
-	if len(workload) == 0 {
-		return 0, fmt.Errorf("%s requires a workload command", ModeContainerInit)
-	}
 	// Subscribe before starting the child so an early exit still triggers a reap.
 	childSignals := make(chan os.Signal, 1)
 	signal.Notify(childSignals, syscall.SIGCHLD)

@@ -1,4 +1,4 @@
-package main
+package firewall
 
 import (
 	"net/netip"
@@ -8,36 +8,23 @@ import (
 	"testing"
 
 	"github.com/google/nftables/expr"
+	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
-
-func TestReadSandboxLaunchRejectsInvalidJSON(t *testing.T) {
-	for _, input := range []string{
-		``,
-		`{`,
-		`{"Unknown":true}`,
-		`{"Firewall":{"Blocked":["invalid"]}}`,
-	} {
-		if _, err := readSandboxLaunch(strings.NewReader(input)); err == nil {
-			t.Fatalf("accepted invalid firewall input %q", input)
-		}
-	}
-}
 
 func TestInstallFirewallRejectsInvalidPolicyEntries(t *testing.T) {
 	for _, test := range []struct {
-		input, want string
+		policy Firewall
+		want   string
 	}{
-		{`{"Blocked":[""]}`, "invalid blocked prefix"},
-		{`{"Allowed":[""]}`, "invalid allowed endpoint"},
-		{`{"Allowed":["192.168.1.50:0"]}`, "invalid allowed endpoint"},
-		{`{"Allowed":["[fe80::1%eth0]:8000"]}`, "invalid allowed endpoint"},
+		{Firewall{Blocked: []netip.Prefix{{}}}, "invalid blocked prefix"},
+		{Firewall{Allowed: []netip.AddrPort{{}}}, "invalid allowed endpoint"},
+		{Firewall{Allowed: []netip.AddrPort{netip.MustParseAddrPort("192.168.1.50:0")}}, "invalid allowed endpoint"},
+		{Firewall{Allowed: []netip.AddrPort{netip.MustParseAddrPort("[fe80::1%eth0]:8000")}}, "invalid allowed endpoint"},
+		{Firewall{PingGroupRange: utils.Some(PingGroupRange{Low: 2, High: 1})}, "invalid ping group range"},
 	} {
-		plan, err := readSandboxLaunch(strings.NewReader(`{"Firewall":` + test.input + `}`))
-		if err != nil {
-			t.Fatalf("readSandboxLaunch(%s): %v", test.input, err)
-		}
-		if err := plan.Firewall.install(); err == nil || !strings.HasPrefix(err.Error(), test.want) {
-			t.Errorf("install(%s) = %v, want %q", test.input, err, test.want)
+		if err := test.policy.Install(t.Context(), ns.NetNS{}); err == nil || !strings.HasPrefix(err.Error(), test.want) {
+			t.Errorf("install(%+v) = %v, want %q", test.policy, err, test.want)
 		}
 	}
 }
@@ -59,7 +46,7 @@ func TestFirewallExpandsIPv4BlocksForNAT64(t *testing.T) {
 }
 
 func TestFirewallUsesFixedNonPublicRanges(t *testing.T) {
-	policy := Firewall{Blocked: localPrefixes}
+	policy := Firewall{Blocked: LocalPrefixes}
 	for _, value := range []string{"10.0.0.1", "127.0.0.1", "192.168.1.1", "100.64.0.1", "169.254.169.254", "198.18.0.1", "224.0.0.1", "::", "::1", "fc00::1", "fe80::1", "ff02::1", "2001:db8::1"} {
 		if !policyBlocks(policy, netip.MustParseAddr(value)) {
 			t.Errorf("policy does not block %s", value)
