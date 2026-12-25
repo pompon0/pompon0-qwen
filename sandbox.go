@@ -7,6 +7,7 @@ import (
 	"os"
 
 	"github.com/pompon0/pompon0-qwen/filegen"
+	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
@@ -16,6 +17,10 @@ import (
 // The launcher owns its /tmp run directory and removes it after
 // supervision ends. The shared sandbox home at ~/.cache/qwen-box survives the run.
 func runSandbox(ctx context.Context, invocation Args) error {
+	user, err := sandboxUser()
+	if err != nil {
+		return err
+	}
 	config, err := discoverConfig(ctx, invocation.Localnet)
 	if err != nil {
 		return err
@@ -52,7 +57,7 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	if err := tools.PrepareQwenState(sandboxHome); err != nil {
 		return err
 	}
-	if err := writeRunFiles(runDir, config.Home, invocation.Mode, config.Hosts); err != nil {
+	if err := writeRunFiles(runDir, config.Home, user, invocation.Mode, config.Hosts); err != nil {
 		return err
 	}
 	var cmd []string
@@ -65,8 +70,8 @@ func runSandbox(ctx context.Context, invocation Args) error {
 	default:
 		return fmt.Errorf("unknown sandbox mode %q", invocation.Mode)
 	}
-	policy := Firewall{Blocked: localPrefixes, Allowed: config.Localnet}
-	return runSandboxContainer(ctx, *config, runDir, qwenInstallation.Directory, cmd, policy)
+	policy := firewall.Firewall{Blocked: firewall.LocalPrefixes, Allowed: config.Localnet}
+	return runSandboxContainer(ctx, *config, user, runDir, qwenInstallation.Directory, cmd, policy)
 }
 
 // writeRunFiles assembles the externally managed rootfs passed to crun; it
@@ -74,7 +79,7 @@ func runSandbox(ctx context.Context, invocation Args) error {
 // /usr symlinks, and generated hosts/hostname/passwd/group and lookup files.
 // crun overlays separate writable tmpfs mounts on /tmp and /run, so their contents do
 // not live in this skeleton. The diagnostic host-canary stays outside rootfs.
-func writeRunFiles(runDir, home utils.AbsPath, mode Mode, hosts map[tcp.Host][]netip.Addr) error {
+func writeRunFiles(runDir, home utils.AbsPath, user tools.ContainerUser, mode Mode, hosts map[tcp.Host][]netip.Addr) error {
 	root := runDir.Join("rootfs")
 	// The mount skeleton provides mount points. Executables and libraries come
 	// from read-only host mounts; project, cache, and shared Qwen state persist writes.
@@ -88,7 +93,7 @@ func writeRunFiles(runDir, home utils.AbsPath, mode Mode, hosts map[tcp.Host][]n
 			return fmt.Errorf("Symlink(%s): %w", name, err)
 		}
 	}
-	params := filegen.Params{Root: root, Home: home, UID: os.Getuid(), GID: os.Getgid(), Hosts: hosts}
+	params := filegen.Params{Root: root, Home: home, UID: user.UID, GID: user.GID, Hosts: hosts}
 	if err := params.Generate(); err != nil {
 		return err
 	}

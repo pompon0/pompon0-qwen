@@ -31,14 +31,20 @@ func (e codeError) Error() string { return fmt.Sprintf("exit status %d", e) }
 func (e codeError) exitCode() int { return int(e) }
 
 func main() {
-	// Strip group/other permissions from newly created files and directories
-	// (typically 0600 and 0700), keeping state and credentials private. Child
-	// processes, including Qwen, inherit this mask; existing files are unchanged.
-	syscall.Umask(0o077)
-
 	ctx := context.Background()
-	if len(os.Args) > 1 && Mode(os.Args[1]) == ModeContainerInit {
-		status, err := runContainerInit(ctx, os.Args[2:])
+	arguments := os.Args[1:]
+	var mode Mode
+	if len(arguments) != 0 {
+		mode = Mode(arguments[0])
+	}
+	switch mode {
+	case ModeSandbox, ModeContainerInit, ModeHealthCheckProbe:
+		// Keep newly created files and directories private. Child processes
+		// inherit the mask.
+		syscall.Umask(0o077)
+	}
+	if mode == ModeContainerInit {
+		status, err := runContainerInit(ctx, arguments[1:])
 		if err != nil {
 			slog.Error("container init failed", slog.Any("error", err))
 			os.Exit(1)
@@ -60,45 +66,60 @@ func main() {
 			}
 			return codeError(128 + int(sig.(syscall.Signal)))
 		})
-		args, err := parseArgs(os.Args[1:])
-		if err != nil {
-			return err
-		}
-		switch args.Mode {
-		case ModeQwen, ModeHealthCheck:
-			return runSandbox(ctx, args)
+		switch mode {
+		case ModeSandbox:
+			return runSandboxCommand(ctx, arguments[1:])
 		case ModeHealthCheckProbe:
-			ctx := withLogger(ctx, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})))
-			// The host canary should be absent inside the container.
-			canary := args.Arguments[0]
-			if !filepath.IsAbs(canary) {
-				return fmt.Errorf("host canary path %q must be absolute", canary)
-			}
-			return runHealthCheck(ctx, utils.AbsPath(canary), tools.QwenInstallPath.Join(args.Arguments[1]), os.Stdout)
-		case ModeNetworkSetup:
-			file := os.NewFile(3, "sandbox setup")
-			if file == nil {
-				return errors.New("missing sandbox setup descriptor")
-			}
-			plan, err := readSandboxLaunch(file)
-			_ = file.Close()
-			if err != nil {
-				return err
-			}
-			return runNetworkSetup(ctx, plan)
-		case ModeHelp:
-			return printHelp(os.Stdout, args.Arguments)
+			return runHealthCheckCommand(ctx, arguments)
 		default:
-			return fmt.Errorf("unknown launcher command %q", args.Mode)
+			return startSandbox(ctx, arguments)
 		}
 	})
 	if err != nil {
+		// The sandbox subprocess already reports errors before it exits.
+		if status, ok := err.(codeError); ok && mode != ModeSandbox && mode != ModeHealthCheckProbe {
+			os.Exit(status.exitCode())
+		}
 		slog.Error("sandbox failed", slog.Any("error", err))
 		if codeErr, ok := errors.AsType[codeError](err); ok {
 			os.Exit(codeErr.exitCode())
 		}
 		os.Exit(1)
 	}
+}
+
+// runSandboxCommand parses and dispatches public commands inside the sandbox supervisor.
+func runSandboxCommand(ctx context.Context, arguments []string) error {
+	args, err := parseArgs(arguments)
+	if err != nil {
+		return err
+	}
+	switch args.Mode {
+	case ModeQwen, ModeHealthCheck:
+		return runSandbox(ctx, args)
+	case ModeHelp:
+		return printHelp(os.Stdout, args.Arguments)
+	default:
+		return fmt.Errorf("unknown launcher command %q", args.Mode)
+	}
+}
+
+// runHealthCheckCommand parses and runs the probe inside the workload container.
+func runHealthCheckCommand(ctx context.Context, arguments []string) error {
+	args, err := parseArgs(arguments)
+	if err != nil {
+		return err
+	}
+	if args.Mode == ModeHelp {
+		return printHelp(os.Stdout, args.Arguments)
+	}
+	ctx = withLogger(ctx, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})))
+	// The host canary should be absent inside the container.
+	canary := args.Arguments[0]
+	if !filepath.IsAbs(canary) {
+		return fmt.Errorf("host canary path %q must be absolute", canary)
+	}
+	return runHealthCheck(ctx, utils.AbsPath(canary), tools.QwenInstallPath.Join(args.Arguments[1]), os.Stdout)
 }
 
 type Mode string
@@ -110,7 +131,7 @@ const (
 	// The probe runs inside the sandbox and bypasses host configuration discovery.
 	// It must never load project code, Qwen configuration, or hooks.
 	ModeHealthCheckProbe Mode = "internal-health-check-probe"
-	ModeNetworkSetup     Mode = "internal-network-setup"
+	ModeSandbox          Mode = "internal-sandbox"
 	ModeContainerInit    Mode = "internal-container-init"
 )
 
@@ -204,7 +225,7 @@ func parseArgs(arguments []string) (Args, error) {
 	}
 
 	switch result.Mode {
-	case ModeQwen, ModeHealthCheck, ModeHealthCheckProbe, ModeNetworkSetup, ModeHelp:
+	case ModeQwen, ModeHealthCheck, ModeHealthCheckProbe, ModeHelp:
 	default:
 		return Args{}, fmt.Errorf("unknown launcher command %q", result.Mode)
 	}
@@ -228,10 +249,6 @@ func parseArgs(arguments []string) (Args, error) {
 	case ModeHealthCheck:
 		if len(positionals) != 0 {
 			return Args{}, fmt.Errorf("health-check accepts no positional arguments")
-		}
-	case ModeNetworkSetup:
-		if len(positionals) != 0 {
-			return Args{}, fmt.Errorf("%s accepts no positional arguments", result.Mode)
 		}
 	case ModeHealthCheckProbe:
 		if len(positionals) != 2 {

@@ -227,7 +227,7 @@ their equivalents under the well-known NAT64 prefix.
 | `tools/crun.go` | OCI bundle, crun commands, and private runtime state |
 | `tools/pasta.go` | pasta configuration for the launcher-managed network namespace |
 | `tools/npm.go`, `tools/qwen_state.go` | npm installation and Qwen sandbox configuration |
-| `firewall.go` | nftables destination policy and explicit localnet TCP/UDP exceptions |
+| `firewall/` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs and workload selection |
 | `filegen/` | Sandbox file generation from embedded templates in `filegen/data/` |
 | `supervisor.go` | Namespace setup, pasta and crun lifecycle, and cleanup |
@@ -266,26 +266,37 @@ permissions alone would not make those paths writable. These tmpfs filesystems
 are separate from the launcher's `/tmp/qwen-box-run-*` directory and
 disappear when the container is removed.
 
-The launcher creates a setup process in a child user namespace. One thread
-creates the sandbox network namespace, stays in it, and installs the nftables
-firewall. The setup process uses another thread to start pasta in the host
-network namespace.
+The outer launcher forwards the original arguments to `internal-sandbox`,
+which starts in a child user namespace. The supervisor parses the arguments,
+resolves endpoints, and prepares Qwen and the root filesystem while using the
+host network. It reads the caller’s UID and GID from its namespace mappings.
+Files it creates are owned by the caller on the host. The supervisor holds an
+open descriptor for the sandbox network namespace and
+keeps the thread that created it alive until the supervisor exits so pasta can
+open its proc path.
+Short-lived threads open the firewall connection and start crun. The supervisor
+commits the firewall rules through that connection and starts pasta from the
+host network namespace.
 
 | Process or thread | User namespace | Network namespace |
 | --- | --- | --- |
 | Original launcher | Host | Host |
-| Setup thread that installs the firewall and starts crun | Launcher setup | Firewalled sandbox |
+| Supervisor control flow | Launcher setup | Host |
+| Supervisor thread holding the namespace path open | Launcher setup | Firewalled sandbox |
+| Supervisor threads that open the firewall connection and start crun | Launcher setup | Firewalled sandbox |
 | Pasta | Launcher setup | Host |
 | crun runtime | Launcher setup | Firewalled sandbox |
 | Container init and Qwen | Container | Firewalled sandbox |
 
 Pasta opens its outbound sockets in the host network namespace and creates its
-TAP in the firewalled namespace. After pasta writes its PID file, its runner
+TAP in the firewalled namespace identified by the holder thread's proc path.
+After pasta writes its PID file, its runner
 checks the TAP from a separate thread in that namespace. The runner signals
 readiness once the TAP is up and has the expected addresses and default routes
-for the IP families pasta configured. The setup thread then starts crun. The
-setup thread, crun, and Qwen all share the same firewalled
-network namespace. The setup process also enables ping sockets for the workload
+for the IP families pasta configured. The supervisor then starts crun from a
+thread in the firewalled namespace and waits for it from the host network namespace.
+crun and Qwen share the firewalled network namespace.
+The supervisor also enables ping sockets for the workload
 GID when `/proc/sys` is writable. For a nested launch, the outer container
 provides the starting user and network namespaces labeled “Host” in the table.
 
@@ -330,7 +341,7 @@ The launcher runs pasta separately with these options. [pasta manual](https://ma
 | --- | --- |
 | `--foreground`, `--no-netns-quit` | Let the launcher supervise and stop the pasta process. |
 | `--quiet` | Keeps errors in the pasta log and suppresses routine setup messages. |
-| `--netns-only`, `--netns <path>`, `--config-net` | Attach and configure the TAP in the firewalled namespace shared by the setup thread and Qwen. |
+| `--netns-only`, `--netns <path>`, `--config-net` | Attach and configure the TAP using the namespace holder thread's proc path. |
 | `--ns-ifname qwen-tap` | Gives the TAP a known name for the startup check. |
 | `--runas 0:0` | Keep the caller’s mapped identity in the setup user namespace. |
 | `--pid <pasta-dir>/pasta.pid` | Signals that pasta has initialized and the launcher can check the TAP. |

@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/pompon0/pompon0-qwen/tools"
@@ -193,18 +195,22 @@ func TestHealthCheckProbeParsesFlags(t *testing.T) {
 	}
 }
 
-func TestFirewallSetupParsing(t *testing.T) {
-	args, err := parseArgs([]string{string(ModeNetworkSetup)})
-	if err != nil || args.Mode != ModeNetworkSetup {
-		t.Fatalf("firewall setup dispatch: %+v, %v", args, err)
-	}
-	for _, arguments := range [][]string{
-		{string(ModeNetworkSetup), "0"},
-		{string(ModeNetworkSetup), "extra"},
-		{string(ModeNetworkSetup), "--", "extra"},
+func TestSandboxSupervisorParsesArguments(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want string
+		fail bool
+	}{
+		{args: []string{"help", "health-check"}, want: "Usage: qwen-box [options] health-check"},
+		{args: []string{"--unknown-launcher-option"}, want: "unknown flag: --unknown-launcher-option", fail: true},
 	} {
-		if _, err := parseArgs(arguments); err == nil {
-			t.Fatalf("accepted invalid setup arguments: %v", arguments)
+		cmd := sandboxProcess(t.Context(), append([]string{string(ModeSandbox)}, test.args...))
+		output, err := cmd.CombinedOutput()
+		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+			t.Skipf("cannot create the setup namespaces: %v", err)
+		}
+		if (err != nil) != test.fail || !strings.Contains(string(output), test.want) {
+			t.Errorf("sandbox arguments %q: %v, output %q, want %q", test.args, err, output, test.want)
 		}
 	}
 }

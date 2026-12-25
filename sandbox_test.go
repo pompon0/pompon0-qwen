@@ -4,11 +4,14 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/pompon0/pompon0-qwen/tools"
 )
 
 func TestMinimalRootfs(t *testing.T) {
 	directory := testTempDir(t)
-	if err := writeRunFiles(directory, "/host/home", ModeQwen, nil); err != nil {
+	user := tools.ContainerUser{UID: os.Getuid(), GID: os.Getgid()}
+	if err := writeRunFiles(directory, "/host/home", user, ModeQwen, nil); err != nil {
 		t.Fatal(err)
 	}
 	root := directory.Join("rootfs")
@@ -49,7 +52,8 @@ func TestMinimalRootfs(t *testing.T) {
 
 func TestHealthCheckCreatesHostCanary(t *testing.T) {
 	directory := testTempDir(t)
-	if err := writeRunFiles(directory, "/host/home", ModeHealthCheck, nil); err != nil {
+	user := tools.ContainerUser{UID: os.Getuid(), GID: os.Getgid()}
+	if err := writeRunFiles(directory, "/host/home", user, ModeHealthCheck, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(directory.Join("host-canary").String()); err != nil {

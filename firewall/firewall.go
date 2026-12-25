@@ -1,4 +1,4 @@
-package main
+package firewall
 
 import (
 	"fmt"
@@ -8,6 +8,7 @@ import (
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
@@ -18,10 +19,10 @@ type Firewall struct {
 	Allowed []netip.AddrPort // Explicit destination exceptions to Blocked.
 }
 
-// localPrefixes contains fixed local and special-use ranges. Publicly routable host and LAN addresses are treated
+// LocalPrefixes contains fixed local and special-use ranges. Publicly routable host and LAN addresses are treated
 // like other public destinations, without inspecting host interfaces or routes.
 // This list is read-only.
-var localPrefixes = []netip.Prefix{
+var LocalPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("0.0.0.0/8"),
 	netip.MustParsePrefix("10.0.0.0/8"),
 	netip.MustParsePrefix("100.64.0.0/10"),
@@ -53,8 +54,8 @@ var localPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("ff00::/8"),
 }
 
-// install validates and applies the firewall in the calling thread's network namespace.
-func (policy Firewall) install() error {
+// Install validates and applies the firewall in the target network namespace.
+func (policy Firewall) Install(namespace ns.NetNS) error {
 	for _, prefix := range policy.Blocked {
 		if !prefix.IsValid() || prefix.Addr().Zone() != "" {
 			return fmt.Errorf("invalid blocked prefix %s", prefix)
@@ -66,10 +67,11 @@ func (policy Firewall) install() error {
 		}
 	}
 
-	connection, err := nftables.New()
+	connection, err := namespace.OpenNFTables()
 	if err != nil {
-		return fmt.Errorf("nftables.New(): %w", err)
+		return err
 	}
+	defer connection.CloseLasting()
 	table := connection.AddTable(&nftables.Table{Name: "qwen_egress", Family: nftables.TableFamilyINet})
 	for _, chain := range []struct {
 		name  string
@@ -89,8 +91,7 @@ func (policy Firewall) install() error {
 			connection.AddRule(&nftables.Rule{Table: table, Chain: installed, Exprs: expressions})
 		}
 	}
-	// Commit the complete policy atomically. The short-lived connection opened
-	// by Flush is closed by the library before it returns.
+	// Commit the complete policy atomically.
 	if err := connection.Flush(); err != nil {
 		return fmt.Errorf("nftables.Flush(): %w", err)
 	}

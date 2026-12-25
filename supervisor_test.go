@@ -18,15 +18,40 @@ import (
 
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"golang.org/x/sys/unix"
 )
 
-// testCrun starts the test in the same kind of setup namespaces used by the launcher.
+// inSandboxSupervisor re-executes a test using the launcher's setup namespaces.
+func inSandboxSupervisor(t *testing.T) bool {
+	t.Helper()
+	const child = "QWEN_TEST_SANDBOX_SUPERVISOR"
+	if os.Getenv(child) == t.Name() {
+		return true
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("requires a non-root caller")
+	}
+	cmd := sandboxProcess(t.Context(), []string{"-test.run=^" + regexp.QuoteMeta(t.Name()) + "$", "-test.v"})
+	cmd.Env = append(os.Environ(), child+"="+t.Name())
+	output, err := cmd.CombinedOutput()
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		t.Skipf("cannot create the setup namespaces: %v", err)
+	}
+	if err != nil {
+		t.Fatalf("run test in setup namespaces: %v\n%s", err, output)
+	}
+	t.Logf("%s", output)
+	return false
+}
+
+// testCrun builds a real OCI bundle configuration inside the setup namespaces.
 func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 	t.Helper()
-	const callerUID = "QWEN_TEST_CRUN_UID"
-	const callerGID = "QWEN_TEST_CRUN_GID"
+	if !inSandboxSupervisor(t) {
+		return tools.Crun{}, tools.ContainerConfig{}, false
+	}
 	executable, err := exec.LookPath("crun")
 	if err != nil {
 		t.Skip("crun is required")
@@ -42,32 +67,7 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if os.Getenv(callerUID) == "" {
-		if os.Geteuid() == 0 {
-			t.Skip("requires a non-root caller")
-		}
-		cmd := exec.CommandContext(t.Context(), testExe, "-test.run=^"+regexp.QuoteMeta(t.Name())+"$", "-test.v")
-		cmd.Env = append(os.Environ(), callerUID+"="+strconv.Itoa(os.Getuid()), callerGID+"="+strconv.Itoa(os.Getgid()))
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNS | syscall.CLONE_NEWNET,
-			UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
-			GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
-		}
-		output, err := cmd.CombinedOutput()
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-			t.Skipf("cannot create the setup namespaces: %v", err)
-		}
-		if err != nil {
-			t.Fatalf("run crun test in setup namespaces: %v\n%s", err, output)
-		}
-		t.Logf("%s", output)
-		return tools.Crun{}, tools.ContainerConfig{}, false
-	}
-	uid, err := strconv.Atoi(os.Getenv(callerUID))
-	if err != nil {
-		t.Fatal(err)
-	}
-	gid, err := strconv.Atoi(os.Getenv(callerGID))
+	user, err := sandboxUser()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,10 +76,14 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 	if _, err := workspace.MkdirAll(0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeRunFiles(directory, "/workspace", ModeHealthCheck, nil); err != nil {
+	if err := writeRunFiles(directory, "/workspace", user, ModeHealthCheck, nil); err != nil {
 		t.Fatal(err)
 	}
-	netns, err := os.Readlink("/proc/self/ns/net")
+	namespace, err := ns.NewNetNS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	netns, err := os.Readlink(namespace.Path().String())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,11 +103,12 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 	crun := tools.Crun{Executable: runtime}
 	return crun, tools.ContainerConfig{
 		Name:             tools.ContainerName("qwen-crun-test-" + strings.ToLower(rand.Text())),
-		User:             tools.ContainerUser{UID: uid, GID: gid},
+		User:             user,
+		NetNS:            namespace,
 		RootFS:           directory.Join("rootfs"),
 		WorkingDirectory: "/workspace",
 		Environment: map[string]string{
-			"PATH": "/usr/bin", "EXPECTED_UID": strconv.Itoa(uid), "EXPECTED_GID": strconv.Itoa(gid), "EXPECTED_NETNS": netns, "SETUP_FILTERS": setupFilters,
+			"PATH": "/usr/bin", "EXPECTED_UID": strconv.Itoa(user.UID), "EXPECTED_GID": strconv.Itoa(user.GID), "EXPECTED_NETNS": netns, "SETUP_FILTERS": setupFilters,
 		},
 		Mounts: map[utils.AbsPath]tools.Mount{
 			sandboxLauncherPath: {Source: launcher},

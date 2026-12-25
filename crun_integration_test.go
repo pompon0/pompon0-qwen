@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
@@ -24,9 +25,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// The launcher re-executes the test binary for setup and container init.
+	// The launcher re-executes the test binary for sandbox supervision and container init.
 	// Use the production entry point before Go's test flag parser runs.
-	if len(os.Args) > 1 && (Mode(os.Args[1]) == ModeNetworkSetup || Mode(os.Args[1]) == ModeContainerInit) {
+	if len(os.Args) > 1 && (Mode(os.Args[1]) == ModeSandbox || Mode(os.Args[1]) == ModeContainerInit) {
 		main()
 		return
 	}
@@ -38,6 +39,13 @@ const integrationModelHost tcp.Host = "model.sandbox.test"
 func TestCrunIntegration(t *testing.T) {
 	if os.Getenv("POMPON_CRUN_INTEGRATION") != "1" {
 		t.Skip("set POMPON_CRUN_INTEGRATION=1 to test a live rootless crun sandbox")
+	}
+	if !inSandboxSupervisor(t) {
+		return
+	}
+	user, err := sandboxUser()
+	if err != nil {
+		t.Fatal(err)
 	}
 	for _, test := range []struct {
 		name, network string
@@ -87,8 +95,8 @@ func TestCrunIntegration(t *testing.T) {
 			cmd := []string{
 				"/usr/bin/env",
 				"POMPON_CRUN_PROBE=1",
-				"POMPON_TEST_UID=" + strconv.Itoa(os.Getuid()),
-				"POMPON_TEST_GID=" + strconv.Itoa(os.Getgid()),
+				"POMPON_TEST_UID=" + strconv.Itoa(user.UID),
+				"POMPON_TEST_GID=" + strconv.Itoa(user.GID),
 				"POMPON_TEST_PROJECT=" + config.Project.String(),
 				"POMPON_TEST_CWD=" + config.WorkingDirectory.String(),
 				"POMPON_TEST_MODEL=" + modelAddress.String(),
@@ -105,10 +113,10 @@ func TestCrunIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			config.Hosts[integrationModelHost] = []netip.Addr{bind}
-			if err := writeRunFiles(root, config.Home, ModeHealthCheck, config.Hosts); err != nil {
+			if err := writeRunFiles(root, config.Home, user, ModeHealthCheck, config.Hosts); err != nil {
 				t.Fatal(err)
 			}
-			policy := Firewall{Blocked: localPrefixes, Allowed: config.Localnet}
+			policy := firewall.Firewall{Blocked: firewall.LocalPrefixes, Allowed: config.Localnet}
 			// Overlapping IPv4 and IPv6 ranges must remain valid policy inputs.
 			policy.Blocked = append(slices.Clone(policy.Blocked), netip.PrefixFrom(bind, bind.BitLen()),
 				netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("fd00::/8"))
@@ -138,7 +146,7 @@ func TestCrunIntegration(t *testing.T) {
 						}
 					})
 				}
-				return runSandboxContainer(ctx, config, root, installation, cmd, policy)
+				return runSandboxContainer(ctx, config, user, root, installation, cmd, policy)
 			}); err != nil {
 				t.Fatal(err)
 			}

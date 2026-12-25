@@ -16,6 +16,7 @@ import (
 	"github.com/moby/profiles/seccomp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/sys/unix"
 )
 
@@ -54,13 +55,14 @@ type Mount struct {
 type ContainerConfig struct {
 	Name             ContainerName
 	User             ContainerUser
+	NetNS            ns.NetNS
 	RootFS           utils.AbsPath
 	WorkingDirectory utils.AbsPath
 	Environment      map[string]string
 	Mounts           map[utils.AbsPath]Mount // Keyed by container destination.
 }
 
-// Run starts the workload in the caller's prepared network namespace and waits for cleanup.
+// Run starts the workload in the configured network namespace and waits for cleanup.
 // crun requires effective UID 0 in the launcher-created setup user namespace.
 // An unset stdio runs unattended with stdin, stdout, and stderr connected to the null device.
 func (c Crun) Run(ctx context.Context, config ContainerConfig, cmd []string, stdio utils.Option[Stdio]) (err error) {
@@ -116,8 +118,8 @@ func (c Crun) Run(ctx context.Context, config ContainerConfig, cmd []string, std
 	// container state after the runtime exits, including after a partial startup.
 	process.Cancel = func() error { return process.Process.Signal(syscall.SIGTERM) }
 	process.WaitDelay = shutdownTimeout
-	if err := process.Start(); err != nil {
-		return fmt.Errorf("Start(crun run): %w", err)
+	if err := config.NetNS.Start(process); err != nil {
+		return fmt.Errorf("NetNS.Start(crun run): %w", err)
 	}
 	cleanupContainer = true
 	err = process.Wait()

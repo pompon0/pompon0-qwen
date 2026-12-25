@@ -25,7 +25,7 @@ type Config struct {
 func (c Config) sandboxHome() utils.AbsPath { return c.Home.Join(".cache/qwen-box") }
 
 // discoverConfig resolves explicit localnet entries and builds sandbox configuration from the host working
-// directory and environment. It rejects root users and resolves symlinks in the
+// directory and environment. It resolves symlinks in the
 // working and home directories before choosing the nearest ancestor with a .git
 // directory or regular file. The search excludes the filesystem root; a symlink
 // or other invalid .git marker causes an error. The sandbox working directory
@@ -40,9 +40,6 @@ func (c Config) sandboxHome() utils.AbsPath { return c.Home.Join(".cache/qwen-bo
 // explicitly empty values.
 func discoverConfig(ctx context.Context, localnet Localnet) (*Config, error) {
 	var c Config
-	if os.Geteuid() == 0 {
-		return nil, fmt.Errorf("run as your ordinary host user, without sudo")
-	}
 	cwd, err := utils.Getwd()
 	if err != nil {
 		return nil, err
