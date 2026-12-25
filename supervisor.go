@@ -9,9 +9,43 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/host"
+	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
+
+// workspaceMounts prepares the persistent home at ~/.cache/qwen-box and mounts
+// it alongside the project. The shared home survives the run.
+func workspaceMounts(config *host.Config, extra map[utils.AbsPath]tools.Mount) (map[utils.AbsPath]tools.Mount, error) {
+	home, project := config.Home(), config.Project()
+	sandboxHome := home.Join(".cache/qwen-box")
+	if sandboxHome.Overlap(project) {
+		return nil, fmt.Errorf("sandbox home %s overlaps the project %s", sandboxHome, project)
+	}
+	resolvedHome, err := sandboxHome.MkdirAll(0o700)
+	if err != nil {
+		return nil, fmt.Errorf("MkdirAll(sandbox home): %w", err)
+	}
+	if resolvedHome.Overlap(project) {
+		return nil, fmt.Errorf("sandbox home %s overlaps the project %s", resolvedHome, project)
+	}
+	// Protect repository metadata within the otherwise writable project.
+	// A bind mount also supports the .git file used by worktrees/submodules.
+	gitPath := config.ProjectGit()
+	mounts := map[utils.AbsPath]tools.Mount{
+		home:    {Host: resolvedHome, Writable: true},
+		project: {Host: project, Writable: true},
+		gitPath: {Host: gitPath},
+	}
+	for target, mount := range extra {
+		if _, exists := mounts[target]; exists {
+			return nil, fmt.Errorf("duplicate mount destination %q", target)
+		}
+		mounts[target] = mount
+	}
+	return mounts, nil
+}
 
 // sandboxProcess runs the launcher executable in the setup user and mount namespaces.
 func sandboxProcess(ctx context.Context, user ns.User, arguments []string) (*exec.Cmd, error) {

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/pompon0/pompon0-qwen/firewall"
+	"github.com/pompon0/pompon0-qwen/host"
 	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
@@ -115,11 +117,11 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	}
 	switch args.Mode {
 	case ModeQwen, ModeHealthCheck:
-		config, err := sandbox.Discover(user)
+		hostConfig, err := host.DiscoverConfig()
 		if err != nil {
 			return err
 		}
-		config.Firewall.Allowed, config.EtcHosts, err = args.Localnet.Resolve(ctx)
+		allowed, hosts, err := args.Localnet.Resolve(ctx)
 		if err != nil {
 			return err
 		}
@@ -127,17 +129,13 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		if err != nil {
 			return err
 		}
-		installation, err := config.Host.Tools().InstallNPMPackage(ctx, tools.NPMPackage{
+		installation, err := hostConfig.Tools().InstallNPMPackage(ctx, tools.NPMPackage{
 			Name:    "@qwen-code/qwen-code",
 			Bin:     "qwen",
 			Version: args.Version,
 		})
 		if err != nil {
 			return err
-		}
-		config.ExtraMounts = map[utils.AbsPath]tools.Mount{
-			qwenInstallPath:     {Host: installation.Directory},
-			sandboxLauncherPath: initMount,
 		}
 		request := cmdContainer{PrepareQwen: true}
 		if args.Mode == ModeHealthCheck {
@@ -157,7 +155,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 			request.HealthCheck = utils.Some(cmdHealthCheck{Canary: canary, EntryPoint: installation.EntryPoint})
 		} else {
 			entryPoint := qwenInstallPath.Join(installation.EntryPoint)
-			cmd := append([]string{config.Host.Tools().Node.String(), entryPoint.String()}, args.Arguments...)
+			cmd := append([]string{hostConfig.Tools().Node.String(), entryPoint.String()}, args.Arguments...)
 			request.Workload = utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))
 		}
 		input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
@@ -165,7 +163,28 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 			return err
 		}
 		defer input.Close()
-		config.ExtraFiles = []*os.File{input}
+		mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]tools.Mount{
+			qwenInstallPath:     {Host: installation.Directory},
+			sandboxLauncherPath: initMount,
+		})
+		if err != nil {
+			return err
+		}
+		config := &sandbox.Config{
+			Home:             hostConfig.Home(),
+			WorkingDirectory: hostConfig.WD(),
+			HostTools:        hostConfig.Tools(),
+			User:             user,
+			Firewall: firewall.Firewall{
+				Blocked: firewall.LocalPrefixes,
+				Allowed: allowed,
+				// Setup GID 0 maps to the workload's original GID in its user namespace.
+				PingGroupRange: utils.Some(firewall.PingGroupRange{Low: 0, High: 0}),
+			},
+			EtcHosts:    hosts,
+			ExtraMounts: mounts,
+			ExtraFiles:  []*os.File{input},
+		}
 		stdio := utils.Some(tools.Stdio{Stdin: os.Stdin, Stdout: os.Stdout, Stderr: os.Stderr})
 		return config.Run(ctx, containerInitCommand(), stdio)
 	case ModeHelp:

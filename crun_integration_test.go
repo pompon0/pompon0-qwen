@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/firewall"
+	"github.com/pompon0/pompon0-qwen/host"
 	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
@@ -81,7 +83,7 @@ func TestCrunIntegration(t *testing.T) {
 			}
 			t.Setenv("HOME", home.String())
 			t.Chdir(wd.String())
-			config, err := sandbox.Discover(user)
+			hostConfig, err := host.DiscoverConfig()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,12 +91,8 @@ func TestCrunIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			config.ExtraMounts = map[utils.AbsPath]tools.Mount{
-				qwenInstallPath:     {Host: installation},
-				sandboxLauncherPath: initMount,
-			}
 			for _, name := range []string{".qwen/settings.json", ".qwen/.env", ".qwen/manual-session", "host-secret", ".cache/manual-cache"} {
-				if err := os.WriteFile(config.Host.Home().Join(name).String(), []byte("host data"), 0o600); err != nil {
+				if err := os.WriteFile(hostConfig.Home().Join(name).String(), []byte("host data"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -114,18 +112,16 @@ func TestCrunIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			hosts[integrationModelHost] = []netip.Addr{bind}
-			config.EtcHosts = hosts
-			config.Firewall.Allowed = allowed
 			// Overlapping IPv4 and IPv6 ranges must remain valid policy inputs.
-			config.Firewall.Blocked = append(slices.Clone(config.Firewall.Blocked), netip.PrefixFrom(bind, bind.BitLen()),
+			blocked := append(slices.Clone(firewall.LocalPrefixes), netip.PrefixFrom(bind, bind.BitLen()),
 				netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("fd00::/8"))
 			cmd := []string{
 				"/usr/bin/env",
 				"POMPON_CRUN_PROBE=1",
 				"POMPON_TEST_UID=" + fmt.Sprint(user.UID),
 				"POMPON_TEST_GID=" + fmt.Sprint(user.GID),
-				"POMPON_TEST_PROJECT=" + config.Host.Project().String(),
-				"POMPON_TEST_CWD=" + config.Host.WD().String(),
+				"POMPON_TEST_PROJECT=" + hostConfig.Project().String(),
+				"POMPON_TEST_CWD=" + hostConfig.WD().String(),
 				"POMPON_TEST_MODEL=" + modelAddress.String(),
 				"POMPON_TEST_DENIED=" + deniedAddress.String(),
 				"POMPON_TEST_CANARY=" + canary.String(),
@@ -136,7 +132,27 @@ func TestCrunIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer input.Close()
-			config.ExtraFiles = []*os.File{input}
+			mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]tools.Mount{
+				qwenInstallPath:     {Host: installation},
+				sandboxLauncherPath: initMount,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := &sandbox.Config{
+				Home:             hostConfig.Home(),
+				WorkingDirectory: hostConfig.WD(),
+				HostTools:        hostConfig.Tools(),
+				User:             user,
+				Firewall: firewall.Firewall{
+					Blocked:        blocked,
+					Allowed:        allowed,
+					PingGroupRange: utils.Some(firewall.PingGroupRange{Low: 0, High: 0}),
+				},
+				EtcHosts:    hosts,
+				ExtraMounts: mounts,
+				ExtraFiles:  []*os.File{input},
+			}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			if err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
@@ -168,7 +184,7 @@ func TestCrunIntegration(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			sandboxHome := config.Host.Home().Join(".cache/qwen-box")
+			sandboxHome := mounts[config.Home].Host
 			for _, name := range []string{"settings.json", ".env"} {
 				if data, err := os.ReadFile(sandboxHome.Join(".qwen").Join(name).String()); err != nil || string(data) != "sandbox data" {
 					t.Fatalf("Qwen configuration %s did not persist: %q, %v", name, data, err)

@@ -220,7 +220,7 @@ their equivalents under the well-known NAT64 prefix.
 | `tools/npm.go`, `tools/qwen_state.go` | npm installation and Qwen sandbox configuration |
 | `firewall/` | nftables destination policy and explicit localnet TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs and workload selection |
-| `rootfs/` | Sandbox file generation from embedded templates in `rootfs/data/` |
+| `sandbox/rootfs/` | Sandbox file generation from embedded templates in `sandbox/rootfs/data/` |
 | `supervisor.go` | Namespace setup, pasta and crun lifecycle, and cleanup |
 | `check.go` | Native Go sandbox health-check, including Qwen installation and execution |
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |

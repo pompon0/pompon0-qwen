@@ -1,8 +1,12 @@
 package main
 
 import (
+	"os"
+	"strings"
 	"testing"
 
+	"github.com/pompon0/pompon0-qwen/host"
+	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 )
 
@@ -13,6 +17,33 @@ func testTempDir(t *testing.T) utils.AbsPath {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestWorkspaceMountsRejectsHomeSymlinkIntoProject(t *testing.T) {
+	if _, err := tools.Discover(); err != nil {
+		t.Skipf("host tools unavailable: %v", err)
+	}
+	home := testTempDir(t)
+	project := home.Join("project")
+	if _, err := project.Join(".git").MkdirAll(0o700); err != nil {
+		t.Fatal(err)
+	}
+	cache, err := home.Join(".cache").MkdirAll(0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(project.String(), cache.Join("qwen-box").String()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home.String())
+	t.Chdir(project.String())
+	config, err := host.DiscoverConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspaceMounts(config, nil); err == nil || !strings.Contains(err.Error(), "overlaps the project") {
+		t.Fatalf("workspaceMounts() = %v, want sandbox home overlap", err)
+	}
 }
 
 func TestPathOverlapUsesPathBoundaries(t *testing.T) {

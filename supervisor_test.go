@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pompon0/pompon0-qwen/rootfs"
+	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"

@@ -2,10 +2,11 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
-	"github.com/pompon0/pompon0-qwen/rootfs"
+	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
@@ -14,8 +15,17 @@ import (
 
 // Run prepares the container, applies the firewall, and reaps the workload before cleanup.
 // It starts cmd as supplied and removes its /tmp run directory after supervision ends.
-// The shared home at ~/.cache/qwen-box survives the run.
 func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[tools.Stdio]) error {
+	if uid := os.Geteuid(); uid != 0 {
+		return fmt.Errorf("sandbox supervisor requires effective UID 0 in the setup user namespace, got %d", uid)
+	}
+	if config.User.UID == 0 {
+		return errors.New("run as your ordinary host user, without sudo")
+	}
+	if err := config.User.Verify(); err != nil {
+		return fmt.Errorf("Verify(sandbox user): %w", err)
+	}
+
 	mounts, err := config.mounts()
 	if err != nil {
 		return err
@@ -31,7 +41,7 @@ func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[
 	}
 	params := rootfs.Params{
 		Root:  runDir.Join("rootfs"),
-		Home:  config.Host.Home(),
+		Home:  config.Home,
 		UID:   config.User.UID,
 		GID:   config.User.GID,
 		Hosts: config.EtcHosts,
@@ -50,19 +60,19 @@ func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[
 		Name:             "qwen-box", // crun in private state, so no need to randomize name.
 		User:             config.User,
 		RootFS:           params.Root,
-		WorkingDirectory: config.Host.WD(),
+		WorkingDirectory: config.WorkingDirectory,
 		Environment:      config.Environment(),
 		Mounts:           mounts,
 		ExtraFiles:       config.ExtraFiles,
 		NetNS:            netns,
 	}
 	return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
-		pasta := tools.NewPasta(config.Host.Tools().Pasta, netns)
+		pasta := tools.NewPasta(config.HostTools.Pasta, netns)
 		s.SpawnBg(func() error { return pasta.Run(ctx) })
 		if err := pasta.WaitForReady(ctx); err != nil {
 			return err
 		}
-		crun := tools.Crun{Executable: config.Host.Tools().Crun}
+		crun := tools.Crun{Executable: config.HostTools.Crun}
 		return crun.Run(ctx, container, cmd, stdio)
 	})
 }
