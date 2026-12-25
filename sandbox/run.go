@@ -26,10 +26,6 @@ func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[
 		return fmt.Errorf("Verify(sandbox user): %w", err)
 	}
 
-	mounts, err := config.mounts()
-	if err != nil {
-		return err
-	}
 	directory, err := os.MkdirTemp("/tmp", "qwen-box-run-")
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(): %w", err)
@@ -46,7 +42,12 @@ func (config *Config) Run(ctx context.Context, cmd []string, stdio utils.Option[
 		GID:   config.User.GID,
 		Hosts: config.EtcHosts,
 	}
-	if err := params.Generate(); err != nil {
+	staticMounts, err := params.Generate()
+	if err != nil {
+		return err
+	}
+	mounts, err := config.mounts(staticMounts)
+	if err != nil {
 		return err
 	}
 	netns, err := ns.NewNetNS()

@@ -89,7 +89,7 @@ func testCrun(t *testing.T) (tools.Crun, tools.ContainerConfig, bool) {
 		t.Fatal(err)
 	}
 	params := rootfs.Params{Root: directory.Join("rootfs"), Home: "/workspace", UID: user.UID, GID: user.GID}
-	if err := params.Generate(); err != nil {
+	if _, err := params.Generate(); err != nil {
 		t.Fatal(err)
 	}
 	namespace, err := ns.NewNetNS()

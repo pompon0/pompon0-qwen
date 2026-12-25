@@ -24,7 +24,8 @@ func TestSandboxMounts(t *testing.T) {
 	config := &Config{
 		ExtraMounts: map[utils.AbsPath]tools.Mount{target: extra},
 	}
-	mounts, err := config.mounts()
+	static := map[utils.AbsPath]tools.Mount{"/usr": {Host: "/usr"}}
+	mounts, err := config.mounts(static)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,7 +33,7 @@ func TestSandboxMounts(t *testing.T) {
 		t.Fatalf("extra mount at %q = %+v, want %+v", target, got, extra)
 	}
 	config.ExtraMounts["/usr/"] = extra
-	if _, err := config.mounts(); err == nil || !strings.Contains(err.Error(), `duplicate mount destination "/usr"`) {
+	if _, err := config.mounts(static); err == nil || !strings.Contains(err.Error(), `duplicate mount destination "/usr"`) {
 		t.Fatalf("mounts() = %v, want a collision at /usr", err)
 	}
 }

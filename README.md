@@ -250,6 +250,12 @@ The passwd entry and `HOME` use the resolved host home path. `/bin`, `/sbin`,
 `/lib`, and `/lib64` are symlinks into the read-only `/usr` mount. Selected host
 certificate directories are also mounted read-only.
 
+In `sandbox/rootfs/data/`, `*.empty` creates an empty directory, `*.symlink`
+stores a symlink target, and `*.read` and `*.write` declare same-path host bind
+mounts with read-only or read-write access. A mount marker containing
+`optional` is used only when its host path exists.
+The generator renders `*.tmpl` files to the same path without the suffix.
+
 crun mounts fresh writable tmpfs filesystems over `/tmp` and `/run` with
 `nosuid,nodev`. These hide the corresponding skeleton directories and do not
 expose the host's temporary files. The root filesystem is read-only, so directory

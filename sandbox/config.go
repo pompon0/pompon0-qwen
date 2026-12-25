@@ -3,6 +3,7 @@ package sandbox
 
 import (
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -27,24 +28,9 @@ type Config struct {
 }
 
 // mounts builds the bind mount table and rejects duplicate destinations.
-func (c *Config) mounts() (map[utils.AbsPath]tools.Mount, error) {
-	mounts := map[utils.AbsPath]tools.Mount{
-		"/dev/net/tun": {Host: "/dev/net/tun", Writable: true},
-		"/usr":         {Host: "/usr"},
-	}
-	// Share only the /etc inputs needed by host tools:
-	//   - ssl/certs and ca-certificates provide host CA trust material for TLS.
-	// Keep them read-only to protect lookup configuration and certificate trust.
-	// Mounting all of /etc would also expose unrelated host configuration and
-	// potentially secrets; read-only mounts do not prevent reads. DNS, hosts,
-	// and user/group files are generated separately for the sandbox.
-	for _, path := range []utils.AbsPath{"/etc/ssl/certs", "/etc/ca-certificates"} {
-		if _, err := os.Stat(path.String()); err == nil {
-			mounts[path] = tools.Mount{Host: path}
-		} else if !os.IsNotExist(err) {
-			return nil, fmt.Errorf("Stat(%s): %w", path, err)
-		}
-	}
+func (c *Config) mounts(static map[utils.AbsPath]tools.Mount) (map[utils.AbsPath]tools.Mount, error) {
+	mounts := make(map[utils.AbsPath]tools.Mount, len(static)+len(c.ExtraMounts))
+	maps.Copy(mounts, static)
 	for target, mount := range c.ExtraMounts {
 		if !filepath.IsAbs(target.String()) {
 			return nil, fmt.Errorf("extra mount destination %q must be absolute", target)

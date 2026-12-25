@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
+	"github.com/pompon0/pompon0-qwen/tools"
+	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
 
@@ -13,8 +15,24 @@ func TestMinimalRootfs(t *testing.T) {
 	user := ns.GetUser()
 	root := directory.Join("rootfs")
 	params := rootfs.Params{Root: root, Home: "/host/home", UID: user.UID, GID: user.GID}
-	if err := params.Generate(); err != nil {
+	mounts, err := params.Generate()
+	if err != nil {
 		t.Fatal(err)
+	}
+	for path, want := range map[utils.AbsPath]tools.Mount{
+		"/usr":         {Host: "/usr"},
+		"/dev/net/tun": {Host: "/dev/net/tun", Writable: true},
+	} {
+		if got, ok := mounts[path]; !ok || got != want {
+			t.Errorf("mount %s = %+v, want %+v", path, got, want)
+		}
+	}
+	for _, path := range []utils.AbsPath{"/etc/ssl/certs", "/etc/ca-certificates"} {
+		_, err := os.Stat(path.String())
+		mount, ok := mounts[path]
+		if ok != (err == nil) || (ok && mount != (tools.Mount{Host: path})) {
+			t.Errorf("optional mount %s = %+v (present=%t), host stat error = %v", path, mount, ok, err)
+		}
 	}
 	for _, name := range []string{
 		"rootfs/etc/hosts",
@@ -43,10 +61,15 @@ func TestMinimalRootfs(t *testing.T) {
 			t.Fatalf("symlink descriptor %s must stay in the source tree: %v", name, err)
 		}
 	}
-	for _, name := range []string{"usr", "dev", "proc", "sys", "tmp", "run"} {
+	for _, name := range []string{"proc", "sys", "tmp", "run"} {
 		entries, err := os.ReadDir(root.Join(name).String())
 		if err != nil || len(entries) != 0 {
 			t.Fatalf("expected empty mount directory %s: %v, %v", name, entries, err)
+		}
+	}
+	for _, name := range []string{"proc.empty", "usr.read", "dev/net/tun.write", "etc/ca-certificates.read", "etc/ssl/certs.read"} {
+		if _, err := os.Lstat(root.Join(name).String()); !os.IsNotExist(err) {
+			t.Errorf("marker %s must stay in the source tree: %v", name, err)
 		}
 	}
 	if _, err := os.Stat(directory.Join("host-canary").String()); !os.IsNotExist(err) {
@@ -58,7 +81,7 @@ func TestHealthCheckCreatesHostCanary(t *testing.T) {
 	directory := testTempDir(t)
 	user := ns.GetUser()
 	params := rootfs.Params{Root: directory.Join("rootfs"), Home: "/host/home", UID: user.UID, GID: user.GID}
-	if err := params.Generate(); err != nil {
+	if _, err := params.Generate(); err != nil {
 		t.Fatal(err)
 	}
 	canary, err := writeHostCanary(directory)
