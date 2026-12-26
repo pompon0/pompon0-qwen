@@ -76,7 +76,7 @@ func runHealthCheck(ctx context.Context, request cmdHealthCheck, output io.Write
 		log.Printf("directory %q is writable", path)
 	}
 
-	executables, err := tools.Discover()
+	executables, err := tools.Discover(ctx)
 	if err != nil {
 		return fmt.Errorf("tools.Discover(): %w", err)
 	}

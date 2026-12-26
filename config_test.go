@@ -22,7 +22,7 @@ func testTempDir(t *testing.T) utils.AbsPath {
 }
 
 func TestWorkspaceMountsRejectsHomeSymlinkIntoProject(t *testing.T) {
-	if _, err := tools.Discover(); err != nil {
+	if _, err := tools.Discover(t.Context()); err != nil {
 		t.Skipf("host tools unavailable: %v", err)
 	}
 	home := testTempDir(t)
@@ -39,7 +39,7 @@ func TestWorkspaceMountsRejectsHomeSymlinkIntoProject(t *testing.T) {
 	}
 	t.Setenv("HOME", home.String())
 	t.Chdir(project.String())
-	config, err := host.DiscoverConfig()
+	config, err := host.DiscoverConfig(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}

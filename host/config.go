@@ -2,6 +2,7 @@
 package host
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -42,7 +43,7 @@ func (c *Config) Tools() tools.Tools { return c.tools }
 //
 // It requires crun, pasta, node, and npm in /usr/bin and the
 // distribution seccomp profile.
-func DiscoverConfig() (*Config, error) {
+func DiscoverConfig(ctx context.Context) (*Config, error) {
 	wd, err := utils.Getwd()
 	if err != nil {
 		return nil, err
@@ -70,7 +71,7 @@ func DiscoverConfig() (*Config, error) {
 		return nil, fmt.Errorf("working directory %q must be inside project %q or equal to it", wd, project)
 	}
 
-	hostTools, err := tools.Discover()
+	hostTools, err := tools.Discover(ctx)
 	if err != nil {
 		return nil, err
 	}

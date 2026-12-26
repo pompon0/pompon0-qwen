@@ -84,7 +84,7 @@ func TestCrunIntegration(t *testing.T) {
 			}
 			t.Setenv("HOME", home.String())
 			t.Chdir(wd.String())
-			hostConfig, err := host.DiscoverConfig()
+			hostConfig, err := host.DiscoverConfig(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}

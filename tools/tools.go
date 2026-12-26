@@ -2,11 +2,15 @@
 package tools
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"strings"
 
 	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"golang.org/x/mod/semver"
 	"golang.org/x/sys/unix"
 )
 
@@ -16,8 +20,8 @@ type Tools struct {
 	Crun, Pasta, Node, NPM utils.AbsPath
 }
 
-// Discover verifies the executables at the system paths shared with the sandbox.
-func Discover() (Tools, error) {
+// Discover verifies the executables and minimum versions shared with the sandbox.
+func Discover(ctx context.Context) (Tools, error) {
 	// Our Arch dependencies install these executables at package-owned /usr/bin
 	// paths, preserved inside the sandbox by the read-only /usr mount.
 	t := Tools{
@@ -37,8 +41,50 @@ func Discover() (Tools, error) {
 		}
 		*path = resolved
 	}
+	for _, check := range [...]struct {
+		name    string
+		path    utils.AbsPath
+		prefix  string
+		minimum toolVersion
+	}{
+		{name: "crun", path: t.Crun, prefix: "crun version ", minimum: "v1.32.0"},
+		{name: "Node.js", path: t.Node, minimum: "v22.0.0"},
+	} {
+		output, err := exec.CommandContext(ctx, check.path.String(), "--version").Output()
+		if err != nil {
+			return Tools{}, fmt.Errorf("Output(%s --version): %w", check.name, err)
+		}
+		if err := verifyVersion(string(output), check.prefix, check.minimum); err != nil {
+			return Tools{}, fmt.Errorf("verifyVersion(%s): %w", check.name, err)
+		}
+	}
 	if err := unix.Access(crun.SeccompProfile.String(), unix.R_OK); err != nil {
 		return Tools{}, fmt.Errorf("Access(%s): %w", crun.SeccompProfile, err)
 	}
 	return t, nil
+}
+
+type toolVersion string
+
+func verifyVersion(output, prefix string, minimum toolVersion) error {
+	line, _, _ := strings.Cut(output, "\n")
+	reported, ok := strings.CutPrefix(line, prefix)
+	if !ok {
+		return fmt.Errorf("unrecognized version output %q", line)
+	}
+	version := reported
+	if prefix != "" {
+		version = "v" + reported
+		// crun can omit the patch component before a prerelease or build suffix.
+		if suffix := strings.IndexAny(version, "-+"); suffix >= 0 && strings.Count(version[:suffix], ".") == 1 {
+			version = version[:suffix] + ".0" + version[suffix:]
+		}
+	}
+	if !semver.IsValid(version) {
+		return fmt.Errorf("unrecognized version output %q", line)
+	}
+	if semver.Compare(version, string(minimum)) < 0 {
+		return fmt.Errorf("version %s or later is required (found %s)", strings.TrimPrefix(string(minimum), "v"), reported)
+	}
+	return nil
 }

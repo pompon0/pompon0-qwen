@@ -101,7 +101,7 @@ func TestDiscoverConfigRejectsInvalidHostLayout(t *testing.T) {
 		t.Run(wd.String(), func(t *testing.T) {
 			t.Setenv("HOME", home.String())
 			t.Chdir(wd.String())
-			if _, err := DiscoverConfig(); err == nil || !strings.Contains(err.Error(), "must be strictly inside host home") {
+			if _, err := DiscoverConfig(t.Context()); err == nil || !strings.Contains(err.Error(), "must be strictly inside host home") {
 				t.Fatalf("DiscoverConfig() error = %v, want invalid project location", err)
 			}
 		})
@@ -109,7 +109,7 @@ func TestDiscoverConfigRejectsInvalidHostLayout(t *testing.T) {
 }
 
 func TestDiscoverConfigResolvesPaths(t *testing.T) {
-	if _, err := tools.Discover(); err != nil {
+	if _, err := tools.Discover(t.Context()); err != nil {
 		t.Skipf("host tools unavailable: %v", err)
 	}
 	root := testTempDir(t)
@@ -125,7 +125,7 @@ func TestDiscoverConfigResolvesPaths(t *testing.T) {
 	}
 	t.Setenv("HOME", homeLink.String())
 	t.Chdir(homeLink.Join("project").String())
-	config, err := DiscoverConfig()
+	config, err := DiscoverConfig(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
