@@ -59,14 +59,21 @@ var LocalPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("ff00::/8"),
 }
 
-// Install validates and applies the firewall in the target network namespace.
-func (policy Firewall) Install(namespace ns.NetNS) error {
+// Verify checks the explicit TCP and UDP exceptions.
+func (policy Firewall) Verify() error {
 	for _, ap := range policy.Allowed {
 		if !ap.IsValid() || ap.Port() == 0 || ap.Addr().Zone() != "" {
 			return fmt.Errorf("invalid allowed endpoint %s", ap)
 		}
 	}
+	return nil
+}
 
+// Install validates and applies the firewall in the target network namespace.
+func (policy Firewall) Install(namespace ns.NetNS) error {
+	if err := policy.Verify(); err != nil {
+		return err
+	}
 	connection, err := namespace.OpenNFTables()
 	if err != nil {
 		return err

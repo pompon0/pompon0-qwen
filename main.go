@@ -127,7 +127,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		return err
 	}
 	if args.Help {
-		return printHelp(os.Stdout, args.HealthCheck)
+		return printHelp(os.Stdout, args.DryRun)
 	}
 	if user.UID == 0 {
 		return errors.New("run as your ordinary host user, without sudo")
@@ -152,15 +152,11 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if err != nil {
 		return fmt.Errorf("Parse(%s): %w", settingsPath, err)
 	}
-	selected, ok := (*configured)[args.Sandbox]
+	selected, ok := configured[args.Sandbox]
 	if !ok {
 		return fmt.Errorf("sandbox %q is not configured in %s", args.Sandbox, settingsPath)
 	}
 	network := selected.Network
-	flags, err := qwenFlags(selected)
-	if err != nil {
-		return fmt.Errorf("sandbox %q: %w", args.Sandbox, err)
-	}
 	allowed, hosts, err := resolveEndpoints(ctx, network.Endpoints)
 	if err != nil {
 		return err
@@ -188,41 +184,35 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		networkFirewall = utils.Some(policy)
 	}
 	stdin := os.Stdin
-	var request cmdContainer
-	if args.HealthCheck {
+	if args.DryRun {
 		// The probe needs no input. Non-terminal stdin keeps crun from switching the caller's terminal to raw mode.
 		stdin, err = os.Open(os.DevNull)
 		if err != nil {
-			return fmt.Errorf("Open(health-check stdin): %w", err)
+			return fmt.Errorf("Open(dry-run stdin): %w", err)
 		}
 		defer stdin.Close()
-		directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
-		if err != nil {
-			return fmt.Errorf("MkdirTemp(health check): %w", err)
-		}
-		defer os.RemoveAll(directory)
-		runDir, err := utils.ResolveAbsPath(directory)
-		if err != nil {
-			return fmt.Errorf("ResolveAbsPath(health check directory): %w", err)
-		}
-		canary, err := writeHostCanary(runDir)
-		if err != nil {
-			return err
-		}
-		request.HealthCheck = utils.Some(cmdHealthCheck{
-			Canary:         canary,
-			EntryPoint:     installation.EntryPoint,
-			Endpoint:       selected.Endpoint,
-			APIKey:         effectiveQwenAPIKey(selected.APIKey),
-			Model:          selected.Model,
-			AllowedPublic:  policy.AllowedPublic,
-			AllowedPrivate: policy.AllowedPrivate,
-			Allowed:        policy.Allowed,
-		})
-	} else {
-		entryPoint := qwenInstallPath.Join(installation.EntryPoint)
-		cmd := append([]string{hostConfig.Tools().Node.String(), entryPoint.String()}, flags...)
-		request.Workload = utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))
+	}
+	directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
+	if err != nil {
+		return fmt.Errorf("MkdirTemp(health check): %w", err)
+	}
+	defer os.RemoveAll(directory)
+	runDir, err := utils.ResolveAbsPath(directory)
+	if err != nil {
+		return fmt.Errorf("ResolveAbsPath(health check directory): %w", err)
+	}
+	canary, err := writeHostCanary(runDir)
+	if err != nil {
+		return err
+	}
+	request := cmdContainer{
+		DryRun: args.DryRun,
+		Session: qwenSessionConfig{
+			Canary:     canary,
+			EntryPoint: installation.EntryPoint,
+			Selected:   selected,
+			Policy:     policy,
+		},
 	}
 	input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
 	if err != nil {
@@ -249,13 +239,6 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	}
 	log.Printf("starting sandbox %q", args.Sandbox)
 	return config.Run(ctx, containerInitCommand())
-}
-
-// runHealthCheckCommand runs the probe inside the workload container.
-func runHealthCheckCommand(ctx context.Context, request cmdHealthCheck) error {
-	defer log.SetOutput(log.Writer())
-	log.SetOutput(os.Stdout)
-	return runHealthCheck(ctx, request, os.Stdout)
 }
 
 func dedupFunc[T comparable](s []T, cmp func(a, b T) int) []T {
@@ -293,10 +276,10 @@ func resolveEndpoints(ctx context.Context, endpoints []tcp.HostPort) ([]netip.Ad
 }
 
 type Args struct {
-	Help        bool
-	HealthCheck bool
-	Version     tools.NPMVersion
-	Sandbox     settings.Name
+	Help    bool
+	DryRun  bool
+	Version tools.NPMVersion
+	Sandbox settings.Name
 }
 
 // parseArgs reads launcher options and the sandbox name.
@@ -306,7 +289,7 @@ func parseArgs(arguments []string) (Args, error) {
 	flags.SetOutput(io.Discard)
 	flags.Var(&result.Version, "qwen-version", "Qwen npm version or dist-tag")
 	flags.BoolVarP(&result.Help, "help", "h", false, "Show launcher help")
-	flags.BoolVar(&result.HealthCheck, "health-check", false, "Check sandbox isolation and Qwen installation")
+	flags.BoolVar(&result.DryRun, "dryrun", false, "Run startup checks without starting a Qwen session")
 	if err := flags.Parse(arguments); err != nil {
 		return Args{}, fmt.Errorf("parse launcher flags: %w", err)
 	}
@@ -328,8 +311,8 @@ func parseArgs(arguments []string) (Args, error) {
 	return result, nil
 }
 
-// printHelp writes general usage or help for --health-check.
-func printHelp(output io.Writer, healthCheck bool) error {
+// printHelp writes general usage or help for --dryrun.
+func printHelp(output io.Writer, dryRun bool) error {
 	text := `Run Qwen Code in a rootless Linux sandbox from a Git repository.
 
 Usage:
@@ -337,24 +320,25 @@ Usage:
 
 Options:
   --qwen-version VERSION  Qwen npm version or dist-tag (default latest)
-  --health-check          Check sandbox isolation and Qwen installation
+  --dryrun                Run startup checks without starting a Qwen session
   -h, --help              Show launcher help
 
 Define each sandbox in ` + settings.DefaultPath + `. Its network list accepts
-public, private, all, and TCP/UDP host:port endpoints. Omit the list to run offline.
+public, private, all, and TCP/UDP host:port endpoints. Allow access to the configured endpoint.
 
 Requires crun 1.32 or later, pasta, the containers-common seccomp profile, Node.js 22 or later, and npm.
 npm prepares the selected Qwen version on the host before the sandbox starts.
 Each sandbox keeps its own writable home at ~/.cache/qwen-box/SANDBOX by default.
-Each sandbox requires an OpenAI-compatible endpoint. The model is optional.
+Each sandbox requires an OpenAI-compatible endpoint. If model is omitted, the launcher selects the first model it lists.
 Configuration and packaging: https://github.com/pompon0/pompon0-qwen#readme
 `
-	if healthCheck {
-		text = `Usage: qwen-box [options] --health-check SANDBOX
+	if dryRun {
+		text = `Usage: qwen-box [options] --dryrun SANDBOX
 
 Check filesystem, privileges, and networking isolation inside a fresh sandbox.
 Run the selected Qwen version with Node.js.
 List models from the configured endpoint and check that the configured model is listed.
+Exit before launching the interactive Qwen session.
 Network probes follow the selected sandbox's configuration.
 `
 	}

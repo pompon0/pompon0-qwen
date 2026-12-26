@@ -2,16 +2,21 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"net/netip"
 	"os/exec"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
 
+	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/tcp"
 )
 
 func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
@@ -24,10 +29,10 @@ func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
 
 func TestLauncherParsing(t *testing.T) {
 	for _, test := range []struct {
-		args        []string
-		sandbox     settings.Name
-		help        bool
-		healthCheck bool
+		args    []string
+		sandbox settings.Name
+		help    bool
+		dryRun  bool
 	}{
 		{args: []string{"work"}, sandbox: "work"},
 		{args: []string{"qwen"}, sandbox: "qwen"},
@@ -36,13 +41,13 @@ func TestLauncherParsing(t *testing.T) {
 		{args: []string{"internal"}, sandbox: "internal"},
 		{args: []string{"--help"}, help: true},
 		{args: []string{"-h"}, help: true},
-		{args: []string{"--health-check", "--help"}, help: true, healthCheck: true},
-		{args: []string{"--health-check", "work"}, sandbox: "work", healthCheck: true},
-		{args: []string{"health-check", "--health-check"}, sandbox: "health-check", healthCheck: true},
+		{args: []string{"--dryrun", "--help"}, help: true, dryRun: true},
+		{args: []string{"--dryrun", "work"}, sandbox: "work", dryRun: true},
+		{args: []string{"health-check", "--dryrun"}, sandbox: "health-check", dryRun: true},
 	} {
 		original := slices.Clone(test.args)
 		got, err := parseArgs(test.args)
-		if err != nil || got.Help != test.help || got.HealthCheck != test.healthCheck || got.Sandbox != test.sandbox {
+		if err != nil || got.Help != test.help || got.DryRun != test.dryRun || got.Sandbox != test.sandbox {
 			t.Errorf("parse %v: got %v, %v", test.args, got, err)
 		}
 		if !slices.Equal(original, test.args) {
@@ -52,7 +57,7 @@ func TestLauncherParsing(t *testing.T) {
 }
 
 func TestRejectInvalidLauncherArguments(t *testing.T) {
-	for _, args := range [][]string{nil, {""}, {"--health-check"}, {"work", "extra"}, {"health-check", "work", "extra"}, {"../work"}, {"a/b"}, {internalFlag}, {"qwen", "help"}} {
+	for _, args := range [][]string{nil, {""}, {"--dryrun"}, {"--health-check", "work"}, {"work", "extra"}, {"health-check", "work", "extra"}, {"../work"}, {"a/b"}, {internalFlag}, {"qwen", "help"}} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("accepted %v", args)
 		}
@@ -60,7 +65,7 @@ func TestRejectInvalidLauncherArguments(t *testing.T) {
 }
 
 func TestLauncherRejectsEndpointFlags(t *testing.T) {
-	for _, mode := range [][]string{{"work"}, {"--health-check", "work"}} {
+	for _, mode := range [][]string{{"work"}, {"--dryrun", "work"}} {
 		for _, flag := range []string{"--net=public", "--model=local", "-mlocal", "--auth-type=openai", "--openai-base-url=http://192.168.1.50:11434/v1"} {
 			arguments := append(slices.Clone(mode), flag)
 			if _, err := parseArgs(arguments); err == nil {
@@ -71,7 +76,7 @@ func TestLauncherRejectsEndpointFlags(t *testing.T) {
 	for _, arguments := range [][]string{
 		{"--model"}, {"--auth-type"}, {"--openai-base-url"},
 		{"--unknown-qwen-flag=value"}, {"--prompt", "hello"},
-		{"work", "prompt"}, {"--health-check", "work", "--", "--model=other"},
+		{"work", "prompt"}, {"--dryrun", "work", "--", "--model=other"},
 		{"work", "--", "--model=other"}, {"work", "--", "--help"}, {"work", "--", "prompt"},
 	} {
 		if _, err := parseArgs(arguments); err == nil {
@@ -86,18 +91,18 @@ func TestLauncherHelp(t *testing.T) {
 	if err != nil || !args.Help {
 		t.Fatalf("help dispatch: %+v, %v", args, err)
 	}
-	if err := printHelp(&output, args.HealthCheck); err != nil {
+	if err := printHelp(&output, args.DryRun); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(output.String(), internalFlag) {
 		t.Fatal("private protocol flags exposed in help")
 	}
-	for _, name := range []string{"qwen-box", "--health-check", "--help", "--qwen-version", "settings.yaml"} {
+	for _, name := range []string{"qwen-box", "--dryrun", "--help", "--qwen-version", "settings.yaml"} {
 		if !strings.Contains(output.String(), name) {
 			t.Errorf("help is missing %s", name)
 		}
 	}
-	for _, removed := range []string{"--model", "--auth-type", "--openai-base-url", "--net"} {
+	for _, removed := range []string{"--health-check", "--model", "--auth-type", "--openai-base-url", "--net"} {
 		if strings.Contains(output.String(), removed) {
 			t.Errorf("help advertises removed launcher flag %s", removed)
 		}
@@ -114,20 +119,20 @@ func TestLauncherHelp(t *testing.T) {
 
 func TestQwenVersionSelection(t *testing.T) {
 	for _, test := range []struct {
-		arguments   []string
-		version     tools.NPMVersion
-		healthCheck bool
+		arguments []string
+		version   tools.NPMVersion
+		dryRun    bool
 	}{
 		{arguments: []string{"work"}, version: "latest"},
 		{arguments: []string{"--qwen-version", "0.26.1", "work"}, version: "0.26.1"},
 		{arguments: []string{"--qwen-version=nightly", "work"}, version: "nightly"},
-		{arguments: []string{"--qwen-version", "0.26.1", "--health-check", "work"}, version: "0.26.1", healthCheck: true},
+		{arguments: []string{"--qwen-version", "0.26.1", "--dryrun", "work"}, version: "0.26.1", dryRun: true},
 	} {
 		args, err := parseArgs(test.arguments)
 		if err != nil {
 			t.Fatalf("arguments %v: %v", test.arguments, err)
 		}
-		if args.Version != test.version || args.HealthCheck != test.healthCheck {
+		if args.Version != test.version || args.DryRun != test.dryRun {
 			t.Errorf("arguments %v: got %+v", test.arguments, args)
 		}
 	}
@@ -146,8 +151,8 @@ func TestRejectInvalidQwenVersions(t *testing.T) {
 	}
 }
 
-func TestCmdHealthCheckRejectsInvalidPaths(t *testing.T) {
-	for _, request := range []cmdHealthCheck{
+func TestQwenSessionConfigRejectsInvalidPaths(t *testing.T) {
+	for _, request := range []qwenSessionConfig{
 		{Canary: "relative-canary", EntryPoint: "bin/qwen"},
 		{Canary: "/host/canary", EntryPoint: "/absolute/qwen"},
 		{Canary: "/host/canary", EntryPoint: "../outside/qwen"},
@@ -158,26 +163,30 @@ func TestCmdHealthCheckRejectsInvalidPaths(t *testing.T) {
 	}
 }
 
+func TestQwenSessionConfigRequiresSelectedSandbox(t *testing.T) {
+	session := qwenSessionConfig{Canary: "/tmp/host-canary", EntryPoint: "bin/qwen"}
+	if err := session.Verify(); err == nil || !strings.Contains(err.Error(), "requires a selected sandbox") {
+		t.Fatalf("Verify() = %v, want missing sandbox error", err)
+	}
+}
+
 func TestCmdInternalVerify(t *testing.T) {
 	launcher := utils.Some(cmdLauncher{})
-	workload := utils.Some([]commandArg{"/bin/true"})
-	probe := utils.Some(cmdHealthCheck{
-		Canary: "/tmp/host-canary", EntryPoint: "bin/qwen", Endpoint: "http://model.test/v1", APIKey: "missing",
-	})
+	session := qwenSessionConfig{
+		Canary: "/tmp/host-canary", EntryPoint: "bin/qwen",
+		Selected: &settings.Sandbox{Endpoint: "http://model.test/v1"},
+	}
 	for _, test := range []struct {
 		name    string
 		request cmdInternal
 		valid   bool
 	}{
 		{"launcher", cmdInternal{Launcher: launcher}, true},
-		{"workload", cmdInternal{Container: utils.Some(cmdContainer{Workload: workload})}, true},
-		{"health check", cmdInternal{Container: utils.Some(cmdContainer{HealthCheck: probe})}, true},
+		{"workload with preflight", cmdInternal{Container: utils.Some(cmdContainer{Session: session})}, true},
+		{"dry run with preflight", cmdInternal{Container: utils.Some(cmdContainer{Session: session, DryRun: true})}, true},
 		{"no payload", cmdInternal{}, false},
-		{"both payloads", cmdInternal{Launcher: launcher, Container: utils.Some(cmdContainer{Workload: workload})}, false},
-		{"no action", cmdInternal{Container: utils.Some(cmdContainer{})}, false},
-		{"both actions", cmdInternal{Container: utils.Some(cmdContainer{Workload: workload, HealthCheck: probe})}, false},
-		{"empty workload", cmdInternal{Container: utils.Some(cmdContainer{Workload: utils.Some([]commandArg{})})}, false},
-		{"invalid workload argument", cmdInternal{Container: utils.Some(cmdContainer{Workload: utils.Some([]commandArg{"/bin/true", "a\x00b"})})}, false},
+		{"both payloads", cmdInternal{Launcher: launcher, Container: utils.Some(cmdContainer{Session: session})}, false},
+		{"missing session config", cmdInternal{Container: utils.Some(cmdContainer{})}, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			if err := test.request.Verify(); (err == nil) != test.valid {
@@ -187,13 +196,42 @@ func TestCmdInternalVerify(t *testing.T) {
 	}
 }
 
+func TestContainerConfigurationRoundTrip(t *testing.T) {
+	want := cmdInternal{Container: utils.Some(cmdContainer{
+		DryRun: true,
+		Session: qwenSessionConfig{
+			Canary: "/tmp/host-canary", EntryPoint: "bin/qwen",
+			Selected: &settings.Sandbox{
+				Home: "/home/sandbox", Endpoint: "https://model.test/v1",
+				Model: utils.Some("model-a"), APIKey: utils.Some("test-key"),
+				Network: settings.Network{AllowedPrivate: true, Endpoints: []tcp.HostPort{{Hostname: "model.test", Port: 443}}},
+			},
+			Policy: firewall.Firewall{AllowedPrivate: true, Allowed: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:443")}},
+		},
+	})}
+	input, err := openInternalRequest(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	var got cmdInternal
+	decoder := json.NewDecoder(input)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatal("container request changed after encoding and decoding")
+	}
+}
+
 func TestSandboxSupervisorParsesArguments(t *testing.T) {
 	for _, test := range []struct {
 		args []string
 		want string
 		fail bool
 	}{
-		{args: []string{"--health-check", "--help"}, want: "Usage: qwen-box [options] --health-check SANDBOX"},
+		{args: []string{"--dryrun", "--help"}, want: "Usage: qwen-box [options] --dryrun SANDBOX"},
 		{args: []string{"--unknown-launcher-option"}, want: "unknown flag: --unknown-launcher-option", fail: true},
 		{args: []string{"--unknown-launcher-option\nadditional detail"}, want: "unknown flag: --unknown-launcher-option\nadditional detail", fail: true},
 	} {

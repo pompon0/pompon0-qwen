@@ -35,12 +35,26 @@ func qwenFlags(s *settings.Sandbox) ([]string, error) {
 	}
 	var flags []string
 	if model, ok := s.Model.Get(); ok {
-		if strings.TrimSpace(model) == "" || strings.ContainsRune(model, 0) {
-			return nil, errors.New("model must be set to a nonempty model ID")
+		flag, err := qwenModelFlag(model)
+		if err != nil {
+			return nil, err
 		}
-		flags = append(flags, "--model="+model)
+		flags = append(flags, flag)
 	}
-	return append(flags, "--auth-type", "openai", "--openai-base-url", s.Endpoint, "--openai-api-key="+string(key)), nil
+	return append(flags,
+		"--approval-mode=yolo",
+		"--sandbox=false",
+		"--auth-type", "openai",
+		"--openai-base-url", s.Endpoint,
+		"--openai-api-key="+string(key),
+	), nil
+}
+
+func qwenModelFlag(model string) (string, error) {
+	if strings.TrimSpace(model) == "" || strings.ContainsRune(model, 0) {
+		return "", errors.New("model must be set to a nonempty model ID")
+	}
+	return "--model=" + model, nil
 }
 
 // prepareQwenState creates Qwen's writable state directory in the sandbox home.

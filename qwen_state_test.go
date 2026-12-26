@@ -17,19 +17,19 @@ func TestQwenFlags(t *testing.T) {
 	}{
 		{
 			settings.Sandbox{Endpoint: endpoint + "?api-version=2026-01-01"},
-			[]string{"--auth-type", "openai", "--openai-base-url", endpoint + "?api-version=2026-01-01", "--openai-api-key=missing"},
+			[]string{"--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint + "?api-version=2026-01-01", "--openai-api-key=missing"},
 		},
 		{
 			settings.Sandbox{Endpoint: endpoint, Model: utils.Some("example/model")},
-			[]string{"--model=example/model", "--auth-type", "openai", "--openai-base-url", "https://gateway.example/v1", "--openai-api-key=missing"},
+			[]string{"--model=example/model", "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=missing"},
 		},
 		{
 			settings.Sandbox{Endpoint: endpoint, Model: utils.Some("example/model"), APIKey: utils.Some("")},
-			[]string{"--model=example/model", "--auth-type", "openai", "--openai-base-url", "https://gateway.example/v1", "--openai-api-key=missing"},
+			[]string{"--model=example/model", "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=missing"},
 		},
 		{
 			settings.Sandbox{Endpoint: endpoint, Model: utils.Some("example/model"), APIKey: utils.Some("test-key")},
-			[]string{"--model=example/model", "--auth-type", "openai", "--openai-base-url", "https://gateway.example/v1", "--openai-api-key=test-key"},
+			[]string{"--model=example/model", "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=test-key"},
 		},
 	} {
 		flags, err := qwenFlags(&test.sandbox)

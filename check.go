@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
@@ -32,72 +33,78 @@ type capabilityMask uint64
 
 var checkedCapabilities = [...]capabilityKind{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"}
 
-// runHealthCheck checks sandbox isolation, tool startup, and network access from inside the container.
-func runHealthCheck(ctx context.Context, request cmdHealthCheck, output io.Writer) error {
-	if _, err := os.Stat(request.Canary.String()); !errors.Is(err, os.ErrNotExist) {
+type healthCheckResult struct {
+	node   utils.AbsPath
+	models []string
+}
+
+// runHealthCheck checks sandbox isolation, tool startup, and network access, and returns the endpoint's model IDs.
+func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheckResult, error) {
+	if _, err := os.Stat(session.Canary.String()); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
-			return errors.New("FAIL: host canary visible")
+			return healthCheckResult{}, errors.New("FAIL: host canary visible")
 		}
-		return fmt.Errorf("check host canary: %w", err)
+		return healthCheckResult{}, fmt.Errorf("check host canary: %w", err)
 	}
 	log.Printf("host canary is hidden")
 
 	var filesystem unix.Statfs_t
 	if err := unix.Statfs("/usr", &filesystem); err != nil {
-		return fmt.Errorf("inspect /usr: %w", err)
+		return healthCheckResult{}, fmt.Errorf("inspect /usr: %w", err)
 	}
 	if filesystem.Flags&unix.ST_RDONLY == 0 {
-		return errors.New("FAIL: /usr is not read-only")
+		return healthCheckResult{}, errors.New("FAIL: /usr is not read-only")
 	}
 	log.Printf("system files are read-only at /usr")
 
 	if err := verifyCapabilities(); err != nil {
-		return err
+		return healthCheckResult{}, err
 	}
 	log.Printf("all sandbox capability masks are empty")
 
 	if err := probeNSCreation(ctx); err != nil {
-		return err
+		return healthCheckResult{}, err
 	}
 	log.Printf("child user and network namespaces work")
 
 	cwd, err := utils.Getwd()
 	if err != nil {
-		return err
+		return healthCheckResult{}, err
 	}
 	home, err := utils.UserHomeDir()
 	if err != nil {
-		return err
+		return healthCheckResult{}, err
 	}
 	for _, path := range []utils.AbsPath{cwd, home} {
 		if err := probeWritableDirectory(path); err != nil {
-			return err
+			return healthCheckResult{}, err
 		}
 		log.Printf("directory %q is writable", path)
 	}
 
 	executables, err := tools.Discover(ctx)
 	if err != nil {
-		return fmt.Errorf("tools.Discover(): %w", err)
+		return healthCheckResult{}, fmt.Errorf("tools.Discover(): %w", err)
 	}
-	cmd := exec.CommandContext(ctx, executables.Node.String(), qwenInstallPath.Join(request.EntryPoint).String(), "--version")
-	cmd.Stdout, cmd.Stderr = output, output
+	cmd := exec.CommandContext(ctx, executables.Node.String(), qwenInstallPath.Join(session.EntryPoint).String(), "--version")
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("check Qwen version: %w", err)
+		return healthCheckResult{}, fmt.Errorf("check Qwen version: %w", err)
 	}
 	log.Printf("Qwen version command succeeded")
 
-	if err := probeNetwork(ctx, request); err != nil {
-		return err
+	if err := probeNetwork(ctx, session.Policy); err != nil {
+		return healthCheckResult{}, err
 	}
 	log.Printf("egress probe passed for the configured network policy")
 
-	models, err := probeModels(ctx, request.Endpoint, request.APIKey, request.Model)
+	selected := session.Selected
+	models, err := probeModels(ctx, selected.Endpoint, effectiveQwenAPIKey(selected.APIKey), selected.Model)
 	if err != nil {
-		return fmt.Errorf("probeModels(): %w", err)
+		return healthCheckResult{}, fmt.Errorf("probeModels(): %w", err)
 	}
 	log.Printf("model endpoint returned %d models %q", len(models), models)
-	return nil
+	return healthCheckResult{node: executables.Node, models: models}, nil
 }
 
 func modelsURL(endpoint string) (url.URL, error) {
@@ -236,8 +243,8 @@ var publicProbeAddresses = []netip.AddrPort{
 }
 
 // probeNetwork samples the egress expected for the sandbox's network permissions.
-func probeNetwork(ctx context.Context, request cmdHealthCheck) error {
-	if !request.AllowedPublic && !request.AllowedPrivate && len(request.Allowed) == 0 {
+func probeNetwork(ctx context.Context, policy firewall.Firewall) error {
+	if !policy.AllowedPublic && !policy.AllowedPrivate && len(policy.Allowed) == 0 {
 		links, err := net.Interfaces()
 		if err != nil {
 			return fmt.Errorf("Interfaces(): %w", err)
@@ -249,17 +256,17 @@ func probeNetwork(ctx context.Context, request cmdHealthCheck) error {
 		}
 	}
 	var blocked []netip.AddrPort
-	if !request.AllowedPrivate {
+	if !policy.AllowedPrivate {
 		blocked = append(blocked, blockedProbeAddresses...)
 	}
 	var reachable []netip.AddrPort
-	if request.AllowedPublic {
+	if policy.AllowedPublic {
 		reachable = publicProbeAddresses
 	} else {
 		blocked = append(blocked, publicProbeAddresses...)
 	}
 	blocked = slices.DeleteFunc(blocked, func(address netip.AddrPort) bool {
-		return slices.Contains(request.Allowed, address)
+		return slices.Contains(policy.Allowed, address)
 	})
 	return probeEgress(ctx, blocked, reachable)
 }

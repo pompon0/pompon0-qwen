@@ -5,11 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/pompon0/pompon0-qwen/firewall"
+	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/sys/unix"
@@ -53,8 +54,8 @@ func mapSlice[S, T any](s []S, f func(S) T) []T {
 }
 
 type cmdLauncher struct {
-	User      ns.User      `json:"user"`
-	Arguments []commandArg `json:"arguments"`
+	User      ns.User
+	Arguments []commandArg
 }
 
 // Verify checks the caller IDs and forwarded arguments.
@@ -70,68 +71,44 @@ func (r cmdLauncher) Verify() error {
 	return nil
 }
 
-type cmdHealthCheck struct {
-	Canary         utils.AbsPath        `json:"canary"` // The host canary should be absent inside the container.
-	EntryPoint     string               `json:"entryPoint"`
-	Endpoint       string               `json:"endpoint"`
-	APIKey         qwenAPIKey           `json:"apiKey"`
-	Model          utils.Option[string] `json:"model,omitzero"`
-	AllowedPublic  bool                 `json:"allowedPublic"`
-	AllowedPrivate bool                 `json:"allowedPrivate"`
-	Allowed        []netip.AddrPort     `json:"allowed,omitempty"`
+type qwenSessionConfig struct {
+	Canary     utils.AbsPath // The host canary should be absent inside the container.
+	EntryPoint string
+	Selected   *settings.Sandbox
+	Policy     firewall.Firewall
 }
 
 // Verify checks the host canary, Qwen entry point, and endpoint and network settings.
-func (r cmdHealthCheck) Verify() error {
+func (r qwenSessionConfig) Verify() error {
 	if !filepath.IsAbs(r.Canary.String()) || strings.ContainsRune(r.Canary.String(), 0) {
 		return fmt.Errorf("host canary path %q must be an absolute path without NUL bytes", r.Canary)
 	}
 	if !filepath.IsLocal(r.EntryPoint) || strings.ContainsRune(r.EntryPoint, 0) {
 		return fmt.Errorf("Qwen entry point %q must be relative to the installation directory and contain no NUL bytes", r.EntryPoint)
 	}
-	if _, err := modelsURL(r.Endpoint); err != nil {
+	if r.Selected == nil {
+		return fmt.Errorf("Qwen session requires a selected sandbox")
+	}
+	if _, err := modelsURL(r.Selected.Endpoint); err != nil {
 		return err
 	}
-	if err := r.APIKey.Verify(); err != nil {
+	if err := effectiveQwenAPIKey(r.Selected.APIKey).Verify(); err != nil {
 		return err
 	}
-	for _, address := range r.Allowed {
-		if !address.IsValid() || address.Port() == 0 || address.Addr().Zone() != "" {
-			return fmt.Errorf("invalid health-check endpoint %s", address)
-		}
+	if err := r.Policy.Verify(); err != nil {
+		return fmt.Errorf("Verify(network policy): %w", err)
 	}
 	return nil
 }
 
 type cmdContainer struct {
-	Workload    utils.Option[[]commandArg]   `json:"workload,omitzero"`
-	HealthCheck utils.Option[cmdHealthCheck] `json:"healthCheck,omitzero"`
-}
-
-// Verify checks that the container has exactly one valid action.
-func (r cmdContainer) Verify() error {
-	probe, hasHealthCheck := r.HealthCheck.Get()
-	workload, hasWorkload := r.Workload.Get()
-	if hasHealthCheck == hasWorkload {
-		return fmt.Errorf("container request must specify exactly one of workload or health check")
-	}
-	if hasHealthCheck {
-		return probe.Verify()
-	}
-	if len(workload) == 0 || len(workload[0]) == 0 {
-		return fmt.Errorf("workload requires an executable")
-	}
-	for i, arg := range workload {
-		if err := arg.Verify(); err != nil {
-			return fmt.Errorf("Verify(argument %d): %w", i, err)
-		}
-	}
-	return nil
+	Session qwenSessionConfig
+	DryRun  bool
 }
 
 type cmdInternal struct {
-	Launcher  utils.Option[cmdLauncher]  `json:"launcher,omitzero"`
-	Container utils.Option[cmdContainer] `json:"container,omitzero"`
+	Launcher  utils.Option[cmdLauncher]
+	Container utils.Option[cmdContainer]
 }
 
 // Verify checks that the request has exactly one valid payload.
@@ -144,7 +121,10 @@ func (r cmdInternal) Verify() error {
 	if launch {
 		return launcher.Verify()
 	}
-	return container.Verify()
+	if err := container.Session.Verify(); err != nil {
+		return fmt.Errorf("Verify(Qwen session): %w", err)
+	}
+	return nil
 }
 
 // openInternalRequest writes JSON to an anonymous file for inheritance on FD 3.
@@ -203,11 +183,5 @@ func runInternal(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("container request requires PID 1")
 	}
 	container, _ := request.Container.Get()
-	if probe, healthCheck := container.HealthCheck.Get(); healthCheck {
-		return 0, runInterruptible(ctx, func(ctx context.Context) error {
-			return runHealthCheckCommand(ctx, probe)
-		})
-	}
-	workload, _ := container.Workload.Get()
-	return runContainerInit(ctx, mapSlice(workload, func(arg commandArg) string { return string(arg) }))
+	return runContainerCommand(ctx, container)
 }

@@ -45,7 +45,6 @@ connection. [Pasta architecture](https://passt.top/passt/about/#pasta)
 
 ```sh
 cd /path/to/project
-qwen-box --health-check work
 qwen-box work
 ```
 
@@ -61,8 +60,8 @@ marker is needed.
 
 ## Usage and configuration
 
-* `qwen-box [options] SANDBOX` launches Qwen in a named sandbox.
-* `qwen-box --health-check SANDBOX` checks the selected sandbox's isolation and the installed Qwen version.
+* `qwen-box [options] SANDBOX` runs startup checks and launches Qwen in a named sandbox.
+* `qwen-box --dryrun SANDBOX` runs the same checks and exits before starting a Qwen session.
 * `qwen-box --help` prints help without starting the sandbox.
 * `--qwen-version VERSION` selects a published npm version or dist-tag.
 
@@ -77,8 +76,6 @@ sandboxes:
     network: ["ollama.lan:11434"]
     endpoint: http://ollama.lan:11434/v1
     model: qwen3:8b
-  - name: offline
-    endpoint: https://gateway.example/v1
 ```
 
 Each sandbox has a writable home on the host at
@@ -89,6 +86,11 @@ resolved when settings load. Runs of the same sandbox keep its state and caches.
 Quote sandbox names and string values that look like YAML booleans or numbers,
 such as `"on"` or `"001"`.
 
+The sandbox needs network access to its model endpoint at startup. When
+`model` is omitted, qwen-box selects the first model ID returned by the endpoint.
+Qwen runs in YOLO approval mode with its own sandbox disabled. The qwen-box
+container provides isolation.
+
 ### Qwen version and installation
 
 The default version is `latest`. Select a specific release or npm dist-tag at startup:
@@ -96,7 +98,7 @@ The default version is `latest`. Select a specific release or npm dist-tag at st
 ```sh
 qwen-box work                              # latest
 qwen-box --qwen-version 0.26.1 work         # specific release
-qwen-box --qwen-version 0.26.1 --health-check work
+qwen-box --qwen-version 0.26.1 --dryrun work
 ```
 
 Before starting the sandbox, the launcher uses `npm exec` to prepare the
@@ -238,9 +240,11 @@ container is removed.
 The outer launcher sends its UID, GID, and original arguments to the
 supervisor in a JSON request on FD 3. The supervisor starts in a child user
 namespace, parses the arguments, resolves endpoints, and prepares Qwen and the
-root filesystem while using the host network. Crun preserves FD 3 for the
-container's init request, so standard input and the terminal remain available
-to the workload. Both processes use the same `--internal` entry point.
+root filesystem while using the host network. It passes the selected sandbox
+configuration and resolved firewall policy to container init on FD 3. Init
+runs the checks and builds the Qwen command, with standard input and the
+terminal available to the workload. Both processes use the same `--internal`
+entry point.
 Files it creates are owned by the caller on the host. The supervisor holds an
 open descriptor for the sandbox network namespace and
 keeps the thread that created it alive until the supervisor exits so pasta can
@@ -343,7 +347,7 @@ go vet ./...
 Tests cover policy, project selection, environment filtering, Qwen configuration,
 sandbox files, and live crun tests for privilege dropping, mounts, terminal
 I/O, exit status, and cancellation. The
-`--health-check` checks filesystem and network isolation, dropped privileges,
+Before starting Qwen, container init checks filesystem and network isolation, dropped privileges,
 nested namespace creation, and writable project and sandbox home directories.
 It runs the selected Qwen version with Node.js and lists models from the
 configured endpoint. If a model is configured, its ID must appear in the list.

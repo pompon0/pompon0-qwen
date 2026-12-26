@@ -54,7 +54,7 @@ type sandboxYAML struct {
 }
 
 // Parse converts the YAML entries into resolved sandbox configuration.
-func Parse(rawYAML []byte) (*Config, error) {
+func Parse(rawYAML []byte) (Config, error) {
 	raw, err := yaml.Unmarshal[configYAML](rawYAML)
 	if err != nil {
 		return nil, fmt.Errorf("yaml.Unmarshal(settings): %w", err)
@@ -74,7 +74,7 @@ func Parse(rawYAML []byte) (*Config, error) {
 		}
 		config[name] = sandbox
 	}
-	return &config, nil
+	return config, nil
 }
 
 // DefaultHome returns the home-relative path for a sandbox.

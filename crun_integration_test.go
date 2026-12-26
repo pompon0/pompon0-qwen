@@ -31,6 +31,9 @@ func TestMain(m *testing.M) {
 	// The launcher re-executes the test binary for sandbox supervision and container init.
 	// Use the production entry point before Go's test flag parser runs.
 	if len(os.Args) > 1 && os.Args[1] == internalFlag {
+		if len(os.Args) == 3 && os.Args[2] == testWorkloadFlag {
+			os.Exit(runTestWorkload())
+		}
 		main()
 		return
 	}
@@ -123,11 +126,7 @@ func TestCrunIntegration(t *testing.T) {
 				"POMPON_TEST_CANARY=" + canary.String(),
 				sandboxLauncherPath.String(), "-test.run=^TestCrunProbe$", "-test.v",
 			}
-			input, err := openInternalRequest(cmdInternal{Container: utils.Some(cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})})
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer input.Close()
+			input := testWorkloadInput(t, cmd)
 			sandboxHome, err := utils.ResolveAbsPath(settings.DefaultHome("integration"))
 			if err != nil {
 				t.Fatal(err)
@@ -178,7 +177,7 @@ func TestCrunIntegration(t *testing.T) {
 						}
 					})
 				}
-				return config.Run(ctx, containerInitCommand())
+				return config.Run(ctx, testWorkloadCommand())
 			}); err != nil {
 				t.Fatal(err)
 			}

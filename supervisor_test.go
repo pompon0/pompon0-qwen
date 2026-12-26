@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,6 +25,7 @@ import (
 	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
+	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
@@ -135,7 +140,7 @@ func testCrun(t *testing.T) (*crun.CrunConfig, bool) {
 		WorkingDirectory: "/workspace",
 		Files:            []*os.File{null, null, null},
 		Environment: map[string]string{
-			"PATH": "/usr/bin", "EXPECTED_UID": fmt.Sprint(user.UID), "EXPECTED_GID": fmt.Sprint(user.GID), "EXPECTED_NETNS": netns, "SETUP_FILTERS": setupFilters,
+			"HOME": "/workspace", "PATH": "/usr/bin", "EXPECTED_UID": fmt.Sprint(user.UID), "EXPECTED_GID": fmt.Sprint(user.GID), "EXPECTED_NETNS": netns, "SETUP_FILTERS": setupFilters,
 		},
 	}, true
 }
@@ -157,18 +162,192 @@ func TestRootNamespaceAttrsHighIDs(t *testing.T) {
 	}
 }
 
+// TestModelEndpointFixture serves the model catalog from the container's network namespace.
+func TestModelEndpointFixture(t *testing.T) {
+	if os.Getenv("QWEN_TEST_MODEL_ENDPOINT") != "1" {
+		return
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[{"id":"model-z"},{"id":"model-a"}]}`)
+	}))
+	defer server.Close()
+	fmt.Println(server.URL + "/v1")
+	if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func testModelEndpoint(t *testing.T, namespace ns.NetNS) string {
+	t.Helper()
+	cmd := exec.Command("/proc/self/exe", "-test.run=^TestModelEndpointFixture$")
+	cmd.Env = append(os.Environ(), "QWEN_TEST_MODEL_ENDPOINT=1")
+	cmd.Stderr = os.Stderr
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := namespace.Start(cmd); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = input.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Errorf("model endpoint fixture: %v", err)
+		}
+	})
+	address, err := bufio.NewReader(output).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSuffix(address, "\n")
+}
+
+const testWorkloadFlag = "--test-workload"
+
+func testWorkloadCommand() []string {
+	return append(containerInitCommand(), testWorkloadFlag)
+}
+
+func testWorkloadInput(t *testing.T, workload []string) *os.File {
+	t.Helper()
+	file, err := os.CreateTemp(t.TempDir(), "workload")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = file.Close() })
+	args := mapSlice(workload, func(arg string) commandArg { return commandArg(arg) })
+	if err := json.NewEncoder(file).Encode(args); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	return file
+}
+
+// runTestWorkload exercises PID 1's process supervision with non-Qwen commands.
+func runTestWorkload() int {
+	syscall.Umask(0o077)
+	input := os.NewFile(internalConfigFD, "test-workload")
+	var workload []commandArg
+	err := json.NewDecoder(input).Decode(&workload)
+	_ = input.Close()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	status, err := runContainerInit(context.Background(), mapSlice(workload, func(arg commandArg) string { return string(arg) }))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		if code, ok := exitCode(err); ok {
+			return code
+		}
+		return 1
+	}
+	return status
+}
+
+func testContainerWorkload(t *testing.T, config *crun.CrunConfig, workload []string) {
+	t.Helper()
+	config.Cmd = testWorkloadCommand()
+	setContainerInput(config, testWorkloadInput(t, workload))
+}
+
+func setContainerInput(config *crun.CrunConfig, input *os.File) {
+	if len(config.Files) == internalConfigFD {
+		config.Files = append(config.Files, input)
+	} else {
+		config.Files[internalConfigFD] = input
+	}
+}
+
 func testContainerInit(t *testing.T, config *crun.CrunConfig, request cmdContainer) {
 	t.Helper()
+	if _, err := tools.Discover(t.Context()); err != nil {
+		t.Skipf("health-check tools unavailable: %v", err)
+	}
+	canary, err := writeHostCanary(testTempDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const entryPoint = "qwen.js"
+	config.Mounts[qwenInstallPath.Join(entryPoint)] = crun.Mount{File: utils.Some([]byte(`
+if (process.argv[2] === "--version") {
+  console.log("test Qwen version");
+} else {
+  const args = process.argv.slice(2);
+  require("node:fs").writeFileSync("workload-args", JSON.stringify(args));
+}
+`))}
+	request.Session.Canary = canary
+	request.Session.EntryPoint = entryPoint
+	request.Session.Selected.Endpoint = testModelEndpoint(t, config.NetNS)
+	request.Session.Selected.APIKey = utils.Some("test-key")
 	config.Cmd = containerInitCommand()
 	input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = input.Close() })
-	if len(config.Files) == internalConfigFD {
-		config.Files = append(config.Files, input)
-	} else {
-		config.Files[internalConfigFD] = input
+	setContainerInput(config, input)
+}
+
+func TestContainerPreflight(t *testing.T) {
+	config, ready := testCrun(t)
+	if !ready {
+		return
+	}
+	for _, test := range []struct {
+		name        string
+		model       utils.Option[string]
+		dryRun      bool
+		wantArg     string
+		wantFailure bool
+	}{
+		{name: "select-first", wantArg: "--model=model-z"},
+		{name: "keep-configured", model: utils.Some("model-a"), wantArg: "--model=model-a"},
+		{name: "dry-run", dryRun: true},
+		{name: "missing-model", model: utils.Some("missing-model"), wantFailure: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := *config
+			config.Mounts = maps.Clone(config.Mounts)
+			config.Files = slices.Clone(config.Files)
+			workspace := testTempDir(t)
+			config.Mounts["/workspace"] = crun.Mount{Host: utils.Some(workspace), Writable: true}
+			testContainerInit(t, &config, cmdContainer{
+				Session: qwenSessionConfig{Selected: &settings.Sandbox{Model: test.model}}, DryRun: test.dryRun,
+			})
+			if err := config.Run(t.Context()); (err != nil) != test.wantFailure {
+				t.Fatalf("run container = %v, want failure = %t", err, test.wantFailure)
+			}
+			data, err := workspace.Join("workload-args").ReadFile()
+			if test.wantArg == "" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("workload wrote %q, read error = %v", data, err)
+				}
+			} else {
+				var flags []string
+				if err != nil || json.Unmarshal(data, &flags) != nil || len(flags) == 0 || flags[0] != test.wantArg {
+					t.Fatalf("workload got %q, %v, want %q as its model flag", data, err, test.wantArg)
+				}
+				if !slices.Contains(flags, "--approval-mode=yolo") || !slices.Contains(flags, "--openai-api-key=test-key") {
+					t.Fatalf("workload did not receive configured Qwen flags: %q", flags)
+				}
+			}
+		})
 	}
 }
 
@@ -201,7 +380,7 @@ func TestCrunWorkloadExitStatus(t *testing.T) {
 			cmd := []string{"/bin/bash", "-c", test.command}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			testContainerInit(t, config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+			testContainerWorkload(t, config, cmd)
 			err := config.Run(ctx)
 			if test.want == 0 {
 				if err != nil {
@@ -227,15 +406,17 @@ func TestCrunInitErrorReportsContainerOrigin(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = stderr.Close() })
 	config.Files[2] = stderr
-	testContainerInit(t, config, cmdContainer{Workload: utils.Some([]commandArg{"/missing-workload"})})
+	testContainerInit(t, config, cmdContainer{Session: qwenSessionConfig{
+		Selected: &settings.Sandbox{Model: utils.Some("missing-model")},
+	}})
 	if err := config.Run(t.Context()); err == nil {
-		t.Fatal("container started a missing workload")
+		t.Fatal("container accepted a missing model")
 	}
 	output, err := os.ReadFile(stderr.Name())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(output), "origin=container ") || !strings.Contains(string(output), "Start(workload)") {
+	if !strings.Contains(string(output), "origin=container ") || !strings.Contains(string(output), `configured model "missing-model" is missing`) {
 		t.Fatalf("container error log missing its origin or cause: %s", output)
 	}
 }
@@ -323,22 +504,17 @@ printf '%s' "$line"
 printf diagnostic >&2
 `}
 	config.Files = []*os.File{input, output, diagnostics}
-	testContainerInit(t, config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+	testContainerWorkload(t, config, cmd)
 	config.Files = append(config.Files, extra)
 	if err := config.Run(t.Context()); err != nil {
 		data, _ := os.ReadFile(diagnostics.Name())
 		t.Fatalf("run crun: %v\n%s", err, data)
 	}
-	for _, stream := range []struct {
-		file *os.File
-		want string
-	}{
-		{output, "input"}, {diagnostics, "diagnostic"},
-	} {
-		data, err := os.ReadFile(stream.file.Name())
-		if err != nil || string(data) != stream.want {
-			t.Errorf("%s = %q, %v, want %q", stream.file.Name(), data, err, stream.want)
-		}
+	if data, err := os.ReadFile(output.Name()); err != nil || string(data) != "input" {
+		t.Errorf("workload stdout = %q, %v, want input", data, err)
+	}
+	if data, err := os.ReadFile(diagnostics.Name()); err != nil || string(data) != "diagnostic" {
+		t.Errorf("workload stderr = %q, %v, want diagnostic", data, err)
 	}
 	if data, err := workspace.Join(".qwen/settings.json").ReadFile(); err != nil || string(data) != "settings" {
 		t.Fatalf("Qwen configuration did not persist: %q, %v", data, err)
@@ -425,7 +601,7 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 			var bundle string
 			var pid int
 			cmd := []string{"/bin/bash", "-c", test.prefix + "touch ready; exec sleep 30"}
-			testContainerInit(t, &config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+			testContainerWorkload(t, &config, cmd)
 			err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
 				s.SpawnBg(func() error {
 					for {
@@ -558,7 +734,7 @@ read -r _ _ _ _ pgrp _ _ foreground _ < "/proc/$$/stat"
 read -r line
 printf '%s' "$line" > result
 `, "pty-probe", "\xff raw argument"}
-	testContainerInit(t, config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+	testContainerWorkload(t, config, cmd)
 	if err := config.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -580,7 +756,7 @@ grep -q $'^PPid:\t1$' "/proc/$orphan/status"
 touch /workspace/release
 while [[ -e "/proc/$orphan" ]]; do sleep 0.01; done
 `}
-	testContainerInit(t, config, cmdContainer{Workload: utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))})
+	testContainerWorkload(t, config, cmd)
 	if err := config.Run(ctx); err != nil {
 		t.Fatalf("orphan was not adopted and reaped: %v", err)
 	}

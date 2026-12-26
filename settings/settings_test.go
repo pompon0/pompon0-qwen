@@ -40,7 +40,7 @@ func TestParseSandboxes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	work, ok := (*config)["work"]
+	work, ok := config["work"]
 	if !ok {
 		t.Fatal("work settings are missing")
 	}
@@ -57,7 +57,7 @@ func TestParseSandboxes(t *testing.T) {
 	if work.APIKey != utils.Some("example-test-key") {
 		t.Fatal("configured API key did not load")
 	}
-	local, ok := (*config)["local"]
+	local, ok := config["local"]
 	if !ok {
 		t.Fatal("local settings are missing")
 	}
@@ -73,7 +73,7 @@ func TestParseSandboxes(t *testing.T) {
 	if local.Model.IsPresent() || local.APIKey != utils.Some("") {
 		t.Fatal("YAML did not distinguish omitted and explicitly empty settings")
 	}
-	quoted, ok := (*config)["on"]
+	quoted, ok := config["on"]
 	if !ok || quoted.APIKey.IsPresent() {
 		t.Fatal("quoted sandbox name or omitted API key did not load")
 	}
@@ -127,7 +127,7 @@ func TestParseResolvesSandboxHome(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, want := (*config)["work"].Home, target.Join("work"); got != want {
+		if got, want := config["work"].Home, target.Join("work"); got != want {
 			t.Errorf("resolved home for %q = %q, want %q", configured, got, want)
 		}
 	}

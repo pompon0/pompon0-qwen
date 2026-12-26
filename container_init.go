@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -15,6 +16,39 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"golang.org/x/sys/unix"
 )
+
+// runContainerCommand checks the sandbox before selecting a model and starting Qwen.
+func runContainerCommand(ctx context.Context, request cmdContainer) (int, error) {
+	session := request.Session
+	entryPoint := qwenInstallPath.Join(session.EntryPoint)
+	var workload []string
+	if err := runInterruptible(ctx, func(ctx context.Context) error {
+		health, err := runHealthCheck(ctx, session)
+		if err != nil {
+			return err
+		}
+		selected := *session.Selected
+		if !selected.Model.IsPresent() {
+			if len(health.models) == 0 {
+				return errors.New("model endpoint returned no models to select")
+			}
+			selected.Model = utils.Some(health.models[0])
+			log.Printf("selected model %q", health.models[0])
+		}
+		flags, err := qwenFlags(&selected)
+		if err != nil {
+			return fmt.Errorf("qwenFlags(): %w", err)
+		}
+		workload = append([]string{health.node.String(), entryPoint.String()}, flags...)
+		return nil
+	}); err != nil {
+		return 0, err
+	}
+	if request.DryRun {
+		return 0, nil
+	}
+	return runContainerInit(ctx, workload)
+}
 
 // containerInitMount makes the launcher executable available as the container's init.
 func containerInitMount() (crun.Mount, error) {
