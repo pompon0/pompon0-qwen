@@ -293,6 +293,7 @@ func (config *CrunConfig) spec(root utils.AbsPath, terminal bool) (specs.Spec, e
 		Mounts: []specs.Mount{
 			{Destination: "/proc", Type: "proc", Source: "proc", Options: []string{"nosuid", "noexec", "nodev"}},
 			{Destination: "/sys", Type: "sysfs", Source: "sysfs", Options: []string{"nosuid", "noexec", "nodev", "ro"}},
+			{Destination: "/sys/fs/cgroup", Type: "cgroup", Source: "cgroup", Options: []string{"nosuid", "noexec", "nodev", "ro"}},
 			{Destination: "/dev", Type: "tmpfs", Source: "tmpfs", Options: []string{"nosuid", "mode=0755", "size=64m"}},
 			{Destination: "/dev/pts", Type: "devpts", Source: "devpts", Options: []string{"nosuid", "noexec", "newinstance", "ptmxmode=0666", "mode=0620"}},
 			{Destination: "/dev/shm", Type: "tmpfs", Source: "shm", Options: []string{"nosuid", "noexec", "nodev", "mode=1777", "size=64m"}},
@@ -305,10 +306,11 @@ func (config *CrunConfig) spec(root utils.AbsPath, terminal bool) (specs.Spec, e
 			// the nonzero UID needed for the workload's own child UID mappings.
 			UIDMappings: []specs.LinuxIDMapping{{ContainerID: uid, HostID: 0, Size: 1}},
 			GIDMappings: []specs.LinuxIDMapping{{ContainerID: gid, HostID: 0, Size: 1}},
-			// Inherit the prepared network namespace and the caller's cgroup.
+			// Inherit the prepared network namespace and cgroup membership.
 			Namespaces: []specs.LinuxNamespace{
 				{Type: specs.UserNamespace}, {Type: specs.MountNamespace},
 				{Type: specs.PIDNamespace}, {Type: specs.IPCNamespace}, {Type: specs.UTSNamespace},
+				{Type: specs.CgroupNamespace},
 			},
 			MaskedPaths: []string{
 				"/proc/acpi", "/proc/asound", "/proc/kcore", "/proc/keys", "/proc/latency_stats",

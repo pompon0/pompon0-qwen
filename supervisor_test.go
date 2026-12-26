@@ -567,14 +567,23 @@ func TestSandboxOffline(t *testing.T) {
 	if tunErr != nil && !os.IsNotExist(tunErr) {
 		t.Fatal(tunErr)
 	}
+	launcherCgroupNS, err := os.Readlink("/proc/self/ns/cgroup")
+	if err != nil {
+		t.Fatal(err)
+	}
 	cmd := []string{"/bin/bash", "-ec", `
 [[ $USER == "$2" && $LOGNAME == "$2" && $(id -un) == "$2" && $(id -gn) == "$2" ]]
+[[ $(readlink /proc/self/ns/cgroup) != "$3" ]]
+if [[ -f /sys/fs/cgroup/cgroup.controllers ]]; then
+    [[ $(cat /proc/self/cgroup) == 0::/ ]]
+    [[ $(stat -f -c %T /sys/fs/cgroup) == cgroup2fs ]]
+fi
 [[ $(awk -F: 'NR > 2 {gsub(/ /, "", $1); print $1}' /proc/net/dev) == lo ]]
 grep -q '127\.0\.0\.1' /proc/net/fib_trie
 if [[ $1 == true ]]; then [[ -c /dev/net/tun ]]; else [[ ! -e /dev/net/tun ]]; fi
 [[ -r /etc/resolv.conf ]]
 if grep -q '^nameserver' /etc/resolv.conf; then exit 1; fi
-`, "offline-probe", strconv.FormatBool(tunErr == nil), string(username)}
+`, "offline-probe", strconv.FormatBool(tunErr == nil), string(username), launcherCgroupNS}
 	if err := config.Run(t.Context(), cmd); err != nil {
 		t.Fatal(err)
 	}
@@ -719,6 +728,11 @@ func TestCrunInteractiveTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer slave.Close()
+	var launchTerminal unix.Stat_t
+	if err := unix.Fstat(int(slave.Fd()), &launchTerminal); err != nil {
+		t.Fatal(err)
+	}
+	config.Environment["LAUNCH_TERMINAL_DEVICE"] = strconv.FormatUint(uint64(launchTerminal.Dev), 10)
 	if _, err := master.WriteString("interactive input\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -727,6 +741,10 @@ func TestCrunInteractiveTerminal(t *testing.T) {
 	defer cancel()
 	cmd := []string{"/bin/bash", "-ec", `
 [[ -t 0 && -t 1 && -t 2 ]]
+pts_device=$(stat -Lc %d /dev/pts)
+[[ $pts_device != "$LAUNCH_TERMINAL_DEVICE" ]]
+[[ $(stat -Lc %d "/proc/$$/fd/0") == "$pts_device" ]]
+[[ /dev/ptmx -ef /dev/pts/ptmx ]]
 [[ ! -e /proc/$$/fd/3 ]]
 [[ $1 == $'\xff raw argument' ]]
 read -r _ _ _ _ pgrp _ _ foreground _ < "/proc/$$/stat"

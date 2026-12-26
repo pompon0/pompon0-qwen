@@ -11,28 +11,29 @@ import (
 
 func TestQwenFlags(t *testing.T) {
 	const endpoint = "https://gateway.example/v1"
+	const model = "example/model"
 	for _, test := range []struct {
 		sandbox settings.Sandbox
 		want    []string
 	}{
 		{
 			settings.Sandbox{Endpoint: endpoint + "?api-version=2026-01-01"},
-			[]string{"--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint + "?api-version=2026-01-01", "--openai-api-key=missing"},
+			[]string{"--model=" + model, "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint + "?api-version=2026-01-01", "--openai-api-key=missing"},
 		},
 		{
-			settings.Sandbox{Endpoint: endpoint, Model: utils.Some("example/model")},
-			[]string{"--model=example/model", "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=missing"},
+			settings.Sandbox{Endpoint: endpoint},
+			[]string{"--model=" + model, "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=missing"},
 		},
 		{
-			settings.Sandbox{Endpoint: endpoint, Model: utils.Some("example/model"), APIKey: utils.Some("")},
-			[]string{"--model=example/model", "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=missing"},
+			settings.Sandbox{Endpoint: endpoint, APIKey: utils.Some("")},
+			[]string{"--model=" + model, "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=missing"},
 		},
 		{
-			settings.Sandbox{Endpoint: endpoint, Model: utils.Some("example/model"), APIKey: utils.Some("test-key")},
-			[]string{"--model=example/model", "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=test-key"},
+			settings.Sandbox{Endpoint: endpoint, APIKey: utils.Some("test-key")},
+			[]string{"--model=" + model, "--approval-mode=yolo", "--sandbox=false", "--auth-type", "openai", "--openai-base-url", endpoint, "--openai-api-key=test-key"},
 		},
 	} {
-		flags, err := qwenFlags(&test.sandbox)
+		flags, err := qwenFlags(&test.sandbox, model)
 		if err != nil || !slices.Equal(flags, test.want) {
 			t.Errorf("qwenFlags(%+v) = %v, %v, want %v", test.sandbox, flags, err, test.want)
 		}
@@ -41,12 +42,15 @@ func TestQwenFlags(t *testing.T) {
 
 func TestQwenFlagsRejectInvalidSettings(t *testing.T) {
 	const endpoint = "https://gateway.example/v1"
-	for _, sandbox := range []settings.Sandbox{
-		{Endpoint: endpoint, Model: utils.Some("")},
-		{Endpoint: endpoint, APIKey: utils.Some("line\nbreak")},
+	for _, test := range []struct {
+		model  string
+		apiKey utils.Option[string]
+	}{
+		{},
+		{model: "example/model", apiKey: utils.Some("line\nbreak")},
 	} {
-		if _, err := qwenFlags(&sandbox); err == nil {
-			t.Errorf("accepted invalid provider settings %+v", sandbox)
+		if _, err := qwenFlags(&settings.Sandbox{Endpoint: endpoint, APIKey: test.apiKey}, test.model); err == nil {
+			t.Errorf("accepted invalid provider settings %+v", test)
 		}
 	}
 }

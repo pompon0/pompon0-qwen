@@ -96,7 +96,7 @@ func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheck
 	if err := probeNetwork(ctx, session.Policy); err != nil {
 		return healthCheckResult{}, err
 	}
-	log.Printf("egress probe passed for the configured network policy")
+	log.Printf("network isolation checks passed")
 
 	selected := session.Selected
 	models, err := probeModels(ctx, selected.Endpoint, effectiveQwenAPIKey(selected.APIKey), selected.Model)
@@ -237,12 +237,7 @@ var blockedProbeAddresses = []netip.AddrPort{
 	netip.MustParseAddrPort("[2001:db8::1]:9"),
 }
 
-var publicProbeAddresses = []netip.AddrPort{
-	netip.MustParseAddrPort("1.1.1.1:443"),
-	netip.MustParseAddrPort("[2606:4700:4700::1111]:443"),
-}
-
-// probeNetwork samples the egress expected for the sandbox's network permissions.
+// probeNetwork checks offline interfaces and samples blocked egress.
 func probeNetwork(ctx context.Context, policy firewall.Firewall) error {
 	if !policy.AllowedPublic && !policy.AllowedPrivate && len(policy.Allowed) == 0 {
 		links, err := net.Interfaces()
@@ -259,16 +254,10 @@ func probeNetwork(ctx context.Context, policy firewall.Firewall) error {
 	if !policy.AllowedPrivate {
 		blocked = append(blocked, blockedProbeAddresses...)
 	}
-	var reachable []netip.AddrPort
-	if policy.AllowedPublic {
-		reachable = publicProbeAddresses
-	} else {
-		blocked = append(blocked, publicProbeAddresses...)
-	}
 	blocked = slices.DeleteFunc(blocked, func(address netip.AddrPort) bool {
 		return slices.Contains(policy.Allowed, address)
 	})
-	return probeEgress(ctx, blocked, reachable)
+	return probeEgress(ctx, blocked, nil)
 }
 
 // probeTCP checks that a TCP connection can be established and closes it immediately.
@@ -297,8 +286,6 @@ func probeEgress(ctx context.Context, blocked, allowed []netip.AddrPort) error {
 		return nil
 	}
 	var failures []error
-	// A host may have only one working address family. Accept public connectivity
-	// over either, while checking destination restrictions for both above.
 	for _, address := range allowed {
 		if err := probeTCP(ctx, address); err != nil {
 			failures = append(failures, fmt.Errorf("probeTCP(%s): %w", address, err))

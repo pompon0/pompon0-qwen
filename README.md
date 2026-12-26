@@ -24,7 +24,7 @@ UID. The OCI bundle maps those IDs back to the caller’s original UID and GID i
 the workload namespace, preserving host workspace ownership. Each map uses a
 single UID and GID.
 
-crun runs with cgroups disabled and keeps the OCI bundle and runtime state in a
+crun inherits the caller's cgroup membership and keeps the OCI bundle and runtime state in a
 private temporary directory. The launcher owns the root filesystem and
 health-check files. Pasta owns its readiness PID file in a separate directory.
 
@@ -171,8 +171,8 @@ Use a numeric nonzero port and put IPv6 literals in brackets, as in
 
 The host resolves listed names before launch, adds their addresses to the
 sandbox's `/etc/hosts`, and allows each address on the specified TCP and UDP
-port. Lookup failure aborts startup. Connected sandboxes also have Cloudflare
-DNS as a fallback for other names, subject to the same egress rules. Relaunch
+port. Lookup failure aborts startup. Connected sandboxes use Cloudflare DNS as a
+best-effort fallback for other names, subject to the same egress rules. Relaunch
 to refresh a resolved endpoint. The launcher can still download the selected
 Qwen release on the host before starting any sandbox.
 
@@ -208,8 +208,9 @@ The launcher is mounted read-only inside every sandbox for health checks.
 crun uses a fresh root filesystem skeleton with mount points, symlinks, and
 generated `/etc` files. Host `/usr`, including Node.js and npm, is mounted
 read-only. The project and shared sandbox home remain writable. The bundle
-creates private user, mount, PID, IPC, and UTS namespaces and inherits the
-network namespace prepared by the launcher. qwen-box runs its internal init
+creates private user, mount, PID, IPC, UTS, and cgroup namespaces and inherits the
+network namespace prepared by the launcher. It mounts the cgroup hierarchy read-only
+with the inherited cgroup as its root. qwen-box runs its internal init
 mode as PID 1. It starts the workload, forwards signals, and uses containerd’s
 Go reaper package to reap orphaned children and collect the workload’s exit status. The workload starts with empty capability
 sets and `noNewPrivileges` enabled. It can create a child user namespace with

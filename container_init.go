@@ -27,18 +27,19 @@ func runContainerCommand(ctx context.Context, request cmdContainer) (int, error)
 		if err != nil {
 			return err
 		}
-		selected := *session.Selected
-		if !selected.Model.IsPresent() {
+		selected := session.Selected
+		model, configured := selected.Model.Get()
+		if !configured {
 			if len(health.models) == 0 {
 				return errors.New("model endpoint returned no models to select")
 			}
-			selected.Model = utils.Some(health.models[0])
-			log.Printf("selected model %q", health.models[0])
+			model = health.models[0]
 		}
-		flags, err := qwenFlags(&selected)
+		flags, err := qwenFlags(selected, model)
 		if err != nil {
 			return fmt.Errorf("qwenFlags(): %w", err)
 		}
+		log.Printf("Qwen model: %q", model)
 		workload = append([]string{health.node.String(), entryPoint.String()}, flags...)
 		return nil
 	}); err != nil {
