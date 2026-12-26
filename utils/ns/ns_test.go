@@ -5,12 +5,15 @@ package ns
 import (
 	"bytes"
 	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestNetNSStartAndWait(t *testing.T) {
@@ -40,6 +43,9 @@ func TestNetNSStartAndWait(t *testing.T) {
 	if user := GetUser(); user.UID != 0 || user.GID != 0 {
 		t.Fatalf("GetUser() = %+v, want namespace UID and GID 0", user)
 	}
+	if gids, err := AllGIDs(); err != nil || gids != (GIDRange{Low: 0, High: 0}) {
+		t.Fatalf("AllGIDs() = %+v, %v, want 0–0", gids, err)
+	}
 
 	// Start cannot use this thread. Wait runs here after the starting goroutine returns.
 	runtime.LockOSThread()
@@ -59,6 +65,28 @@ func TestNetNSStartAndWait(t *testing.T) {
 	}
 	if target == original {
 		t.Fatalf("expected a fresh network namespace, got %s", target)
+	}
+	loopback, err := namespace.Interface(t.Context(), "lo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loopback.Flags&net.FlagUp == 0 {
+		t.Fatal("loopback is down in the new network namespace")
+	}
+	var proc unix.Statfs_t
+	if err := unix.Statfs("/proc/sys/net/ipv4/ping_group_range", &proc); err != nil {
+		t.Fatal(err)
+	}
+	if proc.Flags&unix.ST_RDONLY == 0 {
+		if err := namespace.run(func() error {
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.IPPROTO_ICMP)
+			if err != nil {
+				return err
+			}
+			return unix.Close(fd)
+		}); err != nil {
+			t.Fatalf("open a ping socket in the new network namespace: %v", err)
+		}
 	}
 
 	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-ec", "readlink /proc/self/ns/net; exit 37")

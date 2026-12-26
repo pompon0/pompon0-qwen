@@ -103,18 +103,15 @@ func TestCrunIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			invocation, err := parseArgs([]string{"--localnet=" + modelAddress.String(), "health-check"})
+			invocation, err := parseArgs([]string{"--net=" + modelAddress.String(), "health-check"})
 			if err != nil {
 				t.Fatal(err)
 			}
-			allowed, hosts, err := invocation.Localnet.Resolve(t.Context())
+			allowed, hosts, err := invocation.Net.Resolve(t.Context())
 			if err != nil {
 				t.Fatal(err)
 			}
 			hosts[integrationModelHost] = []netip.Addr{bind}
-			// Overlapping IPv4 and IPv6 ranges must remain valid policy inputs.
-			blocked := append(slices.Clone(firewall.LocalPrefixes), netip.PrefixFrom(bind, bind.BitLen()),
-				netip.MustParsePrefix("10.0.0.0/9"), netip.MustParsePrefix("fd00::/8"))
 			cmd := []string{
 				"/usr/bin/env",
 				"POMPON_CRUN_PROBE=1",
@@ -144,11 +141,9 @@ func TestCrunIntegration(t *testing.T) {
 				WorkingDirectory: hostConfig.WD(),
 				HostTools:        hostConfig.Tools(),
 				User:             user,
-				Firewall: firewall.Firewall{
-					Blocked:        blocked,
-					Allowed:        allowed,
-					PingGroupRange: utils.Some(firewall.PingGroupRange{Low: 0, High: 0}),
-				},
+				Firewall: utils.Some(firewall.Firewall{
+					Allowed: allowed,
+				}),
 				EtcHosts:    hosts,
 				ExtraMounts: mounts,
 				Files:       []*os.File{os.Stdin, os.Stdout, os.Stderr, internalConfigFD: input},
@@ -367,7 +362,7 @@ func exchangeUDP(ctx context.Context, address string) error {
 	if err := connection.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		return fmt.Errorf("set UDP test deadline: %w", err)
 	}
-	const message = "localnet UDP probe"
+	const message = "whitelist UDP probe"
 	if _, err := connection.Write([]byte(message)); err != nil {
 		return fmt.Errorf("send UDP test packet: %w", err)
 	}

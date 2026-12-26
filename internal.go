@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -70,17 +71,25 @@ func (r cmdLauncher) Verify() error {
 }
 
 type cmdHealthCheck struct {
-	Canary     utils.AbsPath `json:"canary"` // The host canary should be absent inside the container.
-	EntryPoint string        `json:"entryPoint"`
+	Canary         utils.AbsPath    `json:"canary"` // The host canary should be absent inside the container.
+	EntryPoint     string           `json:"entryPoint"`
+	AllowedPublic  bool             `json:"allowedPublic"`
+	AllowedPrivate bool             `json:"allowedPrivate"`
+	Allowed        []netip.AddrPort `json:"allowed,omitempty"`
 }
 
-// Verify checks the host canary path and the entry point within the Qwen installation.
+// Verify checks the host canary path, Qwen entry point, and network probe settings.
 func (r cmdHealthCheck) Verify() error {
 	if !filepath.IsAbs(r.Canary.String()) || strings.ContainsRune(r.Canary.String(), 0) {
 		return fmt.Errorf("host canary path %q must be an absolute path without NUL bytes", r.Canary)
 	}
 	if !filepath.IsLocal(r.EntryPoint) || strings.ContainsRune(r.EntryPoint, 0) {
 		return fmt.Errorf("Qwen entry point %q must be relative to the installation directory and contain no NUL bytes", r.EntryPoint)
+	}
+	for _, address := range r.Allowed {
+		if !address.IsValid() || address.Port() == 0 || address.Addr().Zone() != "" {
+			return fmt.Errorf("invalid health-check endpoint %s", address)
+		}
 	}
 	return nil
 }

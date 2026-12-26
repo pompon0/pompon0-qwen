@@ -5,7 +5,9 @@ package ns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -24,9 +26,11 @@ type NetNS struct {
 	path utils.AbsPath
 }
 
-// NewNetNS creates a network namespace owned by the caller's user namespace.
-// It requires CAP_SYS_ADMIN and dedicates an OS thread to the namespace for the
-// lifetime of the process.
+// NewNetNS creates a network namespace owned by the caller's user namespace
+// and brings up loopback. It also enables unprivileged ping sockets for mapped
+// GIDs when /proc/sys is writable. It requires CAP_SYS_ADMIN to create the
+// namespace and CAP_NET_ADMIN within it for setup. It dedicates an OS thread
+// to the namespace for the lifetime of the process.
 func NewNetNS() (NetNS, error) {
 	type result struct {
 		ns  NetNS
@@ -39,6 +43,23 @@ func NewNetNS() (NetNS, error) {
 			runtime.UnlockOSThread()
 			done <- result{err: fmt.Errorf("Unshare(network namespace): %w", err)}
 			return
+		}
+		if err := enableLoopback(); err != nil {
+			done <- result{err: fmt.Errorf("enableLoopback(): %w", err)}
+			return
+		}
+		gids, err := AllGIDs()
+		if err != nil {
+			done <- result{err: fmt.Errorf("AllGIDs(): %w", err)}
+			return
+		}
+		if err := setPingGroupRange(gids); err != nil {
+			if !errors.Is(err, unix.EROFS) {
+				done <- result{err: err}
+				return
+			}
+			// A nested launcher can inherit a read-only /proc/sys mount.
+			slog.Debug("cannot enable unprivileged ping sockets on read-only procfs")
 		}
 		const threadNS = "/proc/thread-self/ns/net"
 		fd, err := unix.Open(threadNS, unix.O_RDONLY|unix.O_CLOEXEC, 0)
@@ -63,9 +84,6 @@ func (n NetNS) Path() utils.AbsPath { return n.path }
 // must not spawn goroutines, which run independently of this thread's namespace.
 // Go retires the thread when f returns.
 func (n NetNS) run(f func() error) error {
-	if n.path == "" {
-		return os.ErrInvalid
-	}
 	done := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -87,15 +105,40 @@ func (n NetNS) Start(cmd *exec.Cmd) error {
 	return n.run(cmd.Start)
 }
 
-// SetPingGroupRange sets the inclusive range of GIDs allowed to open ping sockets.
-func (n NetNS) SetPingGroupRange(low, high uint32) error {
-	return n.run(func() error {
-		const path = "/proc/sys/net/ipv4/ping_group_range"
-		if err := os.WriteFile(path, fmt.Appendf(nil, "%d %d\n", low, high), 0o600); err != nil {
-			return fmt.Errorf("WriteFile(ping_group_range): %w", err)
-		}
-		return nil
+// enableLoopback brings up the loopback interface in the calling thread's namespace.
+func enableLoopback() error {
+	link, err := net.InterfaceByName("lo")
+	if err != nil {
+		return fmt.Errorf("InterfaceByName(lo): %w", err)
+	}
+	conn, err := netlink.Dial(unix.NETLINK_ROUTE, &netlink.Config{})
+	if err != nil {
+		return fmt.Errorf("Dial(NETLINK_ROUTE): %w", err)
+	}
+	defer conn.Close()
+	data, err := binary.Append(nil, binary.NativeEndian, unix.IfInfomsg{
+		Index: int32(link.Index), Flags: unix.IFF_UP, Change: unix.IFF_UP,
 	})
+	if err != nil {
+		return fmt.Errorf("Append(IfInfomsg): %w", err)
+	}
+	_, err = conn.Execute(netlink.Message{
+		Header: netlink.Header{Type: unix.RTM_NEWLINK, Flags: netlink.Request | netlink.Acknowledge},
+		Data:   data,
+	})
+	if err != nil {
+		return fmt.Errorf("Execute(RTM_NEWLINK lo up): %w", err)
+	}
+	return nil
+}
+
+// setPingGroupRange configures ping sockets in the calling thread's namespace.
+func setPingGroupRange(gids GIDRange) error {
+	const path = "/proc/sys/net/ipv4/ping_group_range"
+	if err := os.WriteFile(path, fmt.Appendf(nil, "%d %d\n", gids.Low, gids.High), 0o600); err != nil {
+		return fmt.Errorf("WriteFile(ping_group_range): %w", err)
+	}
+	return nil
 }
 
 // OpenNFTables opens a connection bound to the namespace. The caller must

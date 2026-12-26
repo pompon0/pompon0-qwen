@@ -1,32 +1,27 @@
 package firewall
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 
 	"github.com/google/nftables"
 	"github.com/google/nftables/binaryutil"
 	"github.com/google/nftables/expr"
-	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
 
-// PingGroupRange specifies the inclusive GIDs allowed to open unprivileged ping sockets.
-type PingGroupRange struct {
-	Low, High uint32
-}
-
-// Firewall describes the destinations and ping socket access permitted by the supervisor.
+// Firewall describes the destinations permitted by the supervisor.
+//
+// The firewall always permits pings routed over loopback. For other targets,
+// ICMP echo requests follow AllowedPublic and AllowedPrivate for both IPv4
+// and IPv6. An entry in Allowed permits only TCP and UDP on its listed port.
 type Firewall struct {
-	Blocked        []netip.Prefix
-	Allowed        []netip.AddrPort // Explicit destination exceptions to Blocked.
-	PingGroupRange utils.Option[PingGroupRange] // When unset, preserve the namespace's ping group range.
+	AllowedPublic  bool
+	AllowedPrivate bool             // Includes all fixed local and special-use ranges.
+	Allowed        []netip.AddrPort // Explicit TCP/UDP exceptions in either class.
 }
 
 // LocalPrefixes contains fixed local and special-use ranges. Publicly routable host and LAN addresses are treated
@@ -65,20 +60,11 @@ var LocalPrefixes = []netip.Prefix{
 }
 
 // Install validates and applies the firewall in the target network namespace.
-func (policy Firewall) Install(ctx context.Context, namespace ns.NetNS) error {
-	for _, prefix := range policy.Blocked {
-		if !prefix.IsValid() || prefix.Addr().Zone() != "" {
-			return fmt.Errorf("invalid blocked prefix %s", prefix)
-		}
-	}
+func (policy Firewall) Install(namespace ns.NetNS) error {
 	for _, ap := range policy.Allowed {
 		if !ap.IsValid() || ap.Port() == 0 || ap.Addr().Zone() != "" {
 			return fmt.Errorf("invalid allowed endpoint %s", ap)
 		}
-	}
-	pingGroups, setPingGroups := policy.PingGroupRange.Get()
-	if setPingGroups && pingGroups.Low > pingGroups.High {
-		return fmt.Errorf("invalid ping group range %d–%d", pingGroups.Low, pingGroups.High)
 	}
 
 	connection, err := namespace.OpenNFTables()
@@ -109,19 +95,10 @@ func (policy Firewall) Install(ctx context.Context, namespace ns.NetNS) error {
 	if err := connection.Flush(); err != nil {
 		return fmt.Errorf("nftables.Flush(): %w", err)
 	}
-	if setPingGroups {
-		if err := namespace.SetPingGroupRange(pingGroups.Low, pingGroups.High); err != nil {
-			if !errors.Is(err, unix.EROFS) {
-				return err
-			}
-			// A nested launcher can inherit a read-only /proc/sys mount.
-			slog.DebugContext(ctx, "cannot enable unprivileged ping sockets on read-only procfs")
-		}
-	}
 	return nil
 }
 
-// outputRules allows local exceptions before rejecting blocked destination ranges.
+// outputRules allows explicit exceptions before rejecting other blocked destinations.
 func (policy Firewall) outputRules() [][]expr.Any {
 	// Traffic routed to lo stays in the namespace, including nftables
 	// reject replies addressed to the sandbox's own interface addresses.
@@ -139,27 +116,33 @@ func (policy Firewall) outputRules() [][]expr.Any {
 			rules = append(rules, accept(expressions...))
 		}
 	}
-	// Separate prefix rules accept overlaps without userspace interval merging.
-	for _, prefix := range policy.Blocked {
-		rules = append(rules, rejectDestination(prefix))
-		if prefix.Addr().Is4() {
-			// The well-known NAT64 prefix embeds IPv4 in its final 32 bits. Apply the
-			// same blocks there so IPv6 translation cannot bypass IPv4 restrictions.
-			address := netip.MustParseAddr("64:ff9b::").As16()
-			ipv4 := prefix.Addr().As4()
-			copy(address[12:], ipv4[:])
-			rules = append(rules, rejectDestination(netip.PrefixFrom(netip.AddrFrom16(address), 96+prefix.Bits())))
+	if policy.AllowedPublic != policy.AllowedPrivate {
+		// Separate prefix rules accept overlaps without userspace interval merging.
+		for _, prefix := range LocalPrefixes {
+			rules = append(rules, egressRule(destinationMatches(prefix), policy.AllowedPrivate))
+			if prefix.Addr().Is4() {
+				// Classify well-known NAT64 destinations by their embedded IPv4 address.
+				address := netip.MustParseAddr("64:ff9b::").As16()
+				ipv4 := prefix.Addr().As4()
+				copy(address[12:], ipv4[:])
+				translated := netip.PrefixFrom(netip.AddrFrom16(address), 96+prefix.Bits())
+				rules = append(rules, egressRule(destinationMatches(translated), policy.AllowedPrivate))
+			}
 		}
 	}
 	for _, family := range []byte{unix.NFPROTO_IPV4, unix.NFPROTO_IPV6} {
-		rules = append(rules, accept(metaEquals(expr.MetaKeyNFPROTO, []byte{family})...))
+		match := metaEquals(expr.MetaKeyNFPROTO, []byte{family})
+		rules = append(rules, egressRule(match, policy.AllowedPublic))
 	}
 	return rules
 }
 
-// rejectDestination rejects packets matching the destination prefix.
-func rejectDestination(prefix netip.Prefix) []expr.Any {
-	return append(destinationMatches(prefix), &expr.Reject{Type: unix.NFT_REJECT_ICMPX_UNREACH, Code: unix.NFT_REJECT_ICMPX_ADMIN_PROHIBITED})
+// egressRule appends an accept or administrative prohibition to the match.
+func egressRule(expressions []expr.Any, allowed bool) []expr.Any {
+	if allowed {
+		return accept(expressions...)
+	}
+	return append(expressions, &expr.Reject{Type: unix.NFT_REJECT_ICMPX_UNREACH, Code: unix.NFT_REJECT_ICMPX_ADMIN_PROHIBITED})
 }
 
 // inputRules follows the official nftables dual-stack workstation example:

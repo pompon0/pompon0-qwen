@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
+	"strings"
 )
 
 // User holds a UID and GID as uint32, matching Linux's unsigned uid_t and gid_t.
@@ -28,4 +30,37 @@ func (u User) Verify() error {
 func GetUser() User {
 	// On 32-bit Go, the signed int result can have its high bit set.
 	return User{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}
+}
+
+// GIDRange is an inclusive range of Linux group IDs.
+type GIDRange struct {
+	Low, High uint32
+}
+
+// AllGIDs returns the smallest range containing all mapped GIDs in the
+// current user namespace. The range may include gaps between mappings.
+func AllGIDs() (GIDRange, error) {
+	const path = "/proc/thread-self/gid_map"
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return GIDRange{}, fmt.Errorf("ReadFile(%s): %w", path, err)
+	}
+	gids := GIDRange{Low: math.MaxUint32}
+	for line := range strings.Lines(string(data)) {
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			return GIDRange{}, fmt.Errorf("invalid GID mapping %q", strings.TrimSpace(line))
+		}
+		first, firstErr := strconv.ParseUint(fields[0], 10, 32)
+		count, countErr := strconv.ParseUint(fields[2], 10, 32)
+		if firstErr != nil || countErr != nil || count == 0 || first+count > math.MaxUint32 {
+			return GIDRange{}, fmt.Errorf("invalid GID mapping %q", strings.TrimSpace(line))
+		}
+		gids.Low = min(gids.Low, uint32(first))
+		gids.High = max(gids.High, uint32(first+count-1))
+	}
+	if gids.Low == math.MaxUint32 {
+		return GIDRange{}, fmt.Errorf("no GIDs mapped in %s", path)
+	}
+	return gids, nil
 }

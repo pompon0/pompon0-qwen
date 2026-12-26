@@ -17,18 +17,21 @@ func TestMinimalRootfs(t *testing.T) {
 		t.Fatal(err)
 	}
 	for path, want := range map[utils.AbsPath]crun.Mount{
-		"/usr":         {Host: utils.Some[utils.AbsPath]("/usr")},
-		"/dev/net/tun": {Host: utils.Some[utils.AbsPath]("/dev/net/tun"), Writable: true},
+		"/usr": {Host: utils.Some[utils.AbsPath]("/usr")},
 	} {
 		got, ok := mounts[path]
 		if !ok || got.Host != want.Host || got.Writable != want.Writable || got.File.IsPresent() || got.Symlink.IsPresent() {
 			t.Errorf("mount %s = %+v, want %+v", path, got, want)
 		}
 	}
-	for _, path := range []utils.AbsPath{"/etc/ssl/certs", "/etc/ca-certificates"} {
+	for path, writable := range map[utils.AbsPath]bool{
+		"/etc/ssl/certs":       false,
+		"/etc/ca-certificates": false,
+		"/dev/net/tun":         true,
+	} {
 		_, err := os.Stat(path.String())
 		mount, ok := mounts[path]
-		if ok != (err == nil) || (ok && (mount.Host.Or("") != path || mount.Writable || mount.File.IsPresent() || mount.Symlink.IsPresent())) {
+		if ok != (err == nil) || (ok && (mount.Host.Or("") != path || mount.Writable != writable || mount.File.IsPresent() || mount.Symlink.IsPresent())) {
 			t.Errorf("optional mount %s = %+v (present=%t), host stat error = %v", path, mount, ok, err)
 		}
 	}

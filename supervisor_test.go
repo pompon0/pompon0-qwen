@@ -19,7 +19,9 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/pompon0/pompon0-qwen/crun"
+	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
+	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
@@ -343,6 +345,35 @@ func TestCrunWithPartialStdio(t *testing.T) {
 	}
 	if data, err := os.ReadFile(output.Name()); err != nil || string(data) != "output" {
 		t.Fatalf("stdout = %q, %v", data, err)
+	}
+}
+
+func TestSandboxOffline(t *testing.T) {
+	runtime, ready := testCrun(t)
+	if !ready {
+		return
+	}
+	config := &sandbox.Config{
+		Home:             "/workspace",
+		WorkingDirectory: "/workspace",
+		HostTools:        tools.Tools{Crun: runtime.Crun, Pasta: "/missing-pasta"},
+		User:             runtime.User,
+		ExtraMounts:      map[utils.AbsPath]crun.Mount{"/workspace": runtime.Mounts["/workspace"]},
+		Files:            []*os.File{os.Stdin, os.Stdout, os.Stderr},
+	}
+	_, tunErr := os.Stat("/dev/net/tun")
+	if tunErr != nil && !os.IsNotExist(tunErr) {
+		t.Fatal(tunErr)
+	}
+	cmd := []string{"/bin/bash", "-ec", `
+[[ $(awk -F: 'NR > 2 {gsub(/ /, "", $1); print $1}' /proc/net/dev) == lo ]]
+grep -q '127\.0\.0\.1' /proc/net/fib_trie
+if [[ $1 == true ]]; then [[ -c /dev/net/tun ]]; else [[ ! -e /dev/net/tun ]]; fi
+[[ -r /etc/resolv.conf ]]
+if grep -q '^nameserver' /etc/resolv.conf; then exit 1; fi
+`, "offline-probe", strconv.FormatBool(tunErr == nil)}
+	if err := config.Run(t.Context(), cmd); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -13,7 +13,7 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
 )
 
-func TestLocalnetHostnameResolution(t *testing.T) {
+func TestNetHostnameResolution(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
@@ -31,12 +31,12 @@ func TestLocalnetHostnameResolution(t *testing.T) {
 		t.Fatal("localhost resolved to no addresses")
 	}
 
-	var localnet Localnet
+	var setting Net
 	duplicate := netip.AddrPortFrom(addresses[0], 8000)
-	if err := localnet.Set("LocalHost:8000,LOCALHOST:9000," + duplicate.String()); err != nil {
+	if err := setting.Set("LocalHost:8000,LOCALHOST:9000," + duplicate.String()); err != nil {
 		t.Fatal(err)
 	}
-	resolved, hosts, err := localnet.Resolve(ctx)
+	resolved, hosts, err := setting.Resolve(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +55,7 @@ func TestLocalnetHostnameResolution(t *testing.T) {
 	}
 }
 
-func TestLocalnetResolutionFailureDiscardsWhitelist(t *testing.T) {
+func TestNetResolutionFailureDiscardsWhitelist(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		hostname tcp.Host
@@ -64,14 +64,14 @@ func TestLocalnetResolutionFailureDiscardsWhitelist(t *testing.T) {
 		{name: "newline in hostname", hostname: "z\ninvalid.test"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var localnet Localnet
+			var setting Net
 			endpoint := tcp.HostPort{Hostname: test.hostname, Port: 9000}
-			if err := localnet.Set("localhost:8000," + endpoint.String()); err != nil {
+			if err := setting.Set("localhost:8000," + endpoint.String()); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			resolved, hosts, err := localnet.Resolve(ctx)
+			resolved, hosts, err := setting.Resolve(ctx)
 			if err == nil || errors.Is(err, context.DeadlineExceeded) || len(resolved) != 0 || len(hosts) != 0 {
 				t.Fatalf("invalid hostname must fail resolution without partial results: %v, %v, %v", resolved, hosts, err)
 			}

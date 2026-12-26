@@ -3,8 +3,8 @@
 A rootless Linux launcher for Qwen Code.
 It runs crun directly with an OCI bundle and a generated root filesystem.
 Programs and libraries come from read-only host mounts. The launcher creates the
-network namespace, installs its nftables firewall, and starts pasta before
-running crun.
+network namespace. When network access is requested, it installs an nftables
+firewall and starts pasta before running crun.
 
 ## Arch Linux package
 
@@ -27,9 +27,11 @@ crun runs with cgroups disabled and keeps the OCI bundle and runtime state in a
 private temporary directory. The launcher owns the root filesystem and
 health-check files. Pasta owns its readiness PID file in a separate directory.
 
-Rootless pasta needs access to `/dev/net/tun`. The OCI bundle also bind mounts
-that device into the sandbox for nested networking. Access is subject to the
-kernel’s namespace capability checks.
+Rootless pasta needs access to `/dev/net/tun`. When available, the OCI bundle
+bind mounts the device into sandboxes for nested networking, including offline
+sandboxes. The device lets a nested run create a TAP in its own network
+namespace and does not connect the outer sandbox to the host network. Access is
+subject to the kernel’s namespace capability checks.
 
 Pasta reads and writes Ethernet frames through a TAP interface inside the
 sandbox. On the host side it opens ordinary TCP and UDP sockets and relays
@@ -43,7 +45,7 @@ connection. [Pasta architecture](https://passt.top/passt/about/#pasta)
 ```sh
 cd /path/to/project
 qwen-box health-check
-qwen-box
+qwen-box --net public
 ```
 
 The nearest `.git` directory or file selects the repository subtree. The project
@@ -62,10 +64,10 @@ marker is needed.
 * `qwen-box health-check` tests filesystem, privileges, networking, and installation/execution of the selected Qwen version.
 * `qwen-box help` prints help without starting the sandbox.
 * `--qwen-version VERSION` selects a published npm version or dist-tag; put it before `--`.
-* `--localnet host:port,...` explicitly allows local TCP and UDP endpoints; omit it for no local exceptions.
+* `--net public,host:port,...` selects allowed network destinations. Omit it for a sandbox with only localhost.
 
 Launcher flags may appear before or after the optional mode, but must precede
-`--`. The launcher recognizes `--qwen-version`, `--localnet`, and `--help`/`-h`. Model and
+`--`. The launcher recognizes `--qwen-version`, `--net`, and `--help`/`-h`. Model and
 endpoint flags belong to Qwen and must follow `--`. Unknown launcher flags and
 extra positional arguments before `--` are rejected. Arguments after `--` are
 forwarded unchanged and cannot select a launcher mode or change the endpoint
@@ -84,7 +86,7 @@ The default version is `latest`. Select a specific release or npm dist-tag at st
 ```sh
 qwen-box                              # latest
 qwen-box --qwen-version 0.26.1         # specific release
-qwen-box --qwen-version latest qwen -- --model your-model
+qwen-box --net public --qwen-version latest qwen -- --model your-model
 qwen-box --qwen-version 0.26.1 health-check
 ```
 
@@ -106,7 +108,7 @@ Configure Qwen and sign in from inside qwen-box. The launcher creates
 - Sandbox settings, sessions, and credentials persist across launches in the
   host's `~/.cache/qwen-box/.qwen`. Manual Qwen runs use the host's own
   `~/.qwen`.
-- Use `--localnet` to allow a model endpoint through the sandbox firewall.
+- Use `--net public` for a public model provider or `--net host:port` for a specific model endpoint.
 - The sandbox `.qwen` directory must be a directory. Newly created state and
   cache directories use mode 0700.
 
@@ -126,7 +128,7 @@ host home path.
 - Other host `/etc` contents are not mounted: read-only access would still
   expose unrelated configuration and potentially secrets. DNS, hosts, and
   user/group files are generated for the sandbox instead.
-- `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount.
+- `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount when present.
 - Launcher executable → `/opt/qwen-box`: read-only launcher and health-check.
 - Selected host npm cache entry → `/opt/qwen-code`: read-only package and dependencies.
 - `/tmp/qwen-box-crun-*/rootfs/` → `/`: a read-only skeleton in the OCI bundle.
@@ -171,62 +173,51 @@ and uses the host `TERM`.
 
 ### Network access
 
-Public IPv4 and IPv6 TCP and UDP egress is allowed. A fixed blacklist blocks private and
-special-use address ranges in both families, including loopback, link-local,
-CGNAT, multicast, and reserved/documentation ranges. Host interfaces and routes
-are not inspected: public addresses remain allowed even when assigned to the
-host or used on a directly connected network. Each blacklist prefix has its own
-nftables rule; overlapping prefixes are valid without sorting or merging.
-The host resolves names supplied with `--localnet` before launch. The launcher
-writes their addresses to `/etc/hosts`. For other names,
-the sandbox queries Cloudflare's public DNS at `1.1.1.1` or
-`2606:4700:4700::1111`, subject to the same egress firewall as other traffic.
-Public IPv6 connectivity depends on the host's IPv6 routes.
+| Option | Sandbox network access |
+| --- | --- |
+| Omitted or `--net=` | A private network namespace with working localhost and no connection to the host network. |
+| `--net public` | Public destinations over IPv4 and IPv6. |
+| `--net private` | Destinations in the fixed local and special-use ranges over IPv4 and IPv6. |
+| `--net host:port` | Only the specified TCP and UDP endpoint. |
+| `--net public,host:port` or `--net private,host:port` | The selected address class plus the specified endpoint. |
+| `--net all` or `--net public,private` | Any outbound destination reachable through pasta. The sandbox still has its own network namespace, and its firewall still filters incoming and forwarded traffic. |
 
-Local access is controlled by the launcher's explicit `--localnet` flag.
+Entries are comma-separated. Repeated `--net` flags accumulate, and `all`
+takes precedence. Use a numeric nonzero port and put IPv6 literals in
+brackets. For example, `qwen-box --net=ollama.lan:11434,[fd12::50]:8000`
+allows those two endpoints. Qwen settings and arguments after `--` cannot
+grant network access.
 
-- Use comma-separated `IP:port` or `dns:port` endpoints, with brackets around IPv6.
-  Each entry allows both TCP and UDP on the specified port.
-- For the Ollama configuration above, run
-  `qwen-box --localnet=192.168.1.50:11434`.
-- For multiple servers, use
-  `qwen-box --localnet=192.168.1.50:11434,[fd12::50]:8000 -- --prompt "Review this"`.
-- For hostnames, use `qwen-box --localnet=ollama.lan:11434`.
-- Entries must include a numeric nonzero port. URLs, CIDRs, scoped IPv6
-  addresses, and empty entries are rejected. `--localnet=` explicitly allows none.
-- Hostname entries are resolved on the host. Each resolved IPv4 and IPv6
-  address goes into the sandbox's `/etc/hosts` and is allowed on the specified
-  port for TCP and UDP. Lookup failure aborts startup.
-- Only explicitly listed or resolved IP addresses and ports bypass the private
-  address blocks. Repeating the flag replaces the previous list.
-- Qwen configuration, credentials, forwarded environment variables, and arguments
-  after `--` cannot grant exceptions. The launcher does not parse model settings.
-- List private model endpoints in `--localnet`, including those configured
-  through `OPENAI_BASE_URL`. Relaunch to refresh lookup results and exceptions.
-- Loopback connections stay inside the sandbox. Access to non-loopback local
-  addresses follows the normal port-specific policy.
+The host resolves listed names before launch, adds their addresses to the
+sandbox's `/etc/hosts`, and allows each address on the specified TCP and UDP
+port. Lookup failure aborts startup. Connected sandboxes also have Cloudflare
+DNS as a fallback for other names, subject to the same egress rules. Relaunch
+to refresh a resolved endpoint. The launcher can still download the selected
+Qwen release on the host before starting any sandbox.
 
-When installing the firewall, the launcher applies IPv4 destination blocks to
-their equivalents under the well-known NAT64 prefix.
+The firewall classifies fixed local and special-use ranges as private,
+including their equivalents under the well-known NAT64 prefix. Publicly
+routable addresses remain public even when assigned to a host or LAN
+interface. Loopback connections stay within the sandbox.
 
 ## Code layout
 
 | File | Responsibility |
 | --- | --- |
-| `main.go` | CLI entry point, launcher flags, localnet resolution, command validation, help, signals, and exit status |
+| `main.go` | CLI entry point, launcher flags, endpoint resolution, command validation, help, signals, and exit status |
 | `config.go` | Git repository discovery, state paths, environment |
 | `tools/tools.go` | Host executable discovery |
 | `crun/crun.go` | OCI bundle, crun commands, and private runtime state |
 | `tools/pasta.go` | pasta configuration for the launcher-managed network namespace |
 | `tools/npm.go`, `tools/qwen_state.go` | npm installation and Qwen sandbox configuration |
-| `firewall/` | nftables destination policy and explicit localnet TCP/UDP exceptions |
+| `firewall/` | nftables destination policy and explicit TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs and workload selection |
 | `sandbox/rootfs/` | Sandbox file generation from embedded templates in `sandbox/rootfs/data/` |
 | `supervisor.go` | Namespace setup, pasta and crun lifecycle, and cleanup |
 | `check.go` | Native Go sandbox health-check, including Qwen installation and execution |
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |
 
-The launcher registers version, localnet, and help flags with `pflag`, selects
+The launcher registers version, network, and help flags with `pflag`, selects
 the optional mode from launcher positional arguments, and passes only arguments
 after `--` to Qwen without inspecting them.
 The launcher is mounted read-only inside every sandbox for health checks.
@@ -246,7 +237,8 @@ its own network namespace and map its UID and GID there.
 The launcher renders `/etc/hosts` with localhost and endpoint entries,
 `/etc/hostname` with `qwen-box`, and minimal `/etc/passwd` and `/etc/group`
 entries for `qwen`. The sandbox uses glibc’s default lookup order, checking
-`/etc/hosts` first and falling back to the public resolvers in `/etc/resolv.conf`.
+`/etc/hosts` first. Connected runs get public fallback resolvers in
+`/etc/resolv.conf`.
 The passwd entry and `HOME` use the resolved host home path. `/bin`, `/sbin`,
 `/lib`, and `/lib64` are symlinks into the read-only `/usr` mount. Selected host
 certificate directories are also mounted read-only.
@@ -276,7 +268,8 @@ keeps the thread that created it alive until the supervisor exits so pasta can
 open its proc path.
 Short-lived threads open the firewall connection and start crun. The supervisor
 commits the firewall rules through that connection and starts pasta from the
-host network namespace.
+host network namespace when connected. Offline runs bring up only loopback
+and start crun directly in the detached namespace.
 
 | Process or thread | User namespace | Network namespace |
 | --- | --- | --- |
@@ -288,7 +281,7 @@ host network namespace.
 | crun runtime | Launcher setup | Firewalled sandbox |
 | Container init and Qwen | Container | Firewalled sandbox |
 
-Pasta opens its outbound sockets in the host network namespace and creates its
+For connected runs, pasta opens its outbound sockets in the host network namespace and creates its
 TAP in the firewalled namespace identified by the holder thread's proc path.
 After pasta writes its PID file, its runner
 checks the TAP from a separate thread in that namespace. The runner signals
@@ -296,8 +289,8 @@ readiness once the TAP is up and has the expected addresses and default routes
 for the IP families pasta configured. The supervisor then starts crun from a
 thread in the firewalled namespace and waits for it from the host network namespace.
 crun and Qwen share the firewalled network namespace.
-The supervisor also enables ping sockets for the workload
-GID when `/proc/sys` is writable. For a nested launch, the outer container
+New network namespaces enable unprivileged ping sockets for their mapped
+GIDs when `/proc/sys` is writable. For a nested launch, the outer container
 provides the starting user and network namespaces labeled “Host” in the table.
 
 crun removes the container when the workload exits. The runner also attempts
@@ -378,7 +371,7 @@ configured Linux host.
 
 A live integration test creates and removes a rootless container using local test
 servers, checks filesystem/privilege isolation, and verifies explicit
-IPv4/IPv6 localnet TCP/UDP-port exceptions. It also verifies the preserved
+IPv4/IPv6 TCP/UDP-port whitelist rules. It also verifies the preserved
 working directory, read-only Git metadata and host settings, writable session
 state, isolation of host files, and persistent isolated caches. It
 uses a test executable inside the container. Each address-family test needs a

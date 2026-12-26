@@ -23,9 +23,10 @@ var templates embed.FS
 
 // Params supplies values for the embedded templates.
 type Params struct {
-	Home  utils.AbsPath // Home path rendered in /etc/passwd.
-	User  ns.User
-	Hosts map[tcp.Host][]netip.Addr
+	Home      utils.AbsPath // Home path rendered in /etc/passwd.
+	User      ns.User
+	Hosts     map[tcp.Host][]netip.Addr
+	PublicDNS []netip.Addr // Public fallback nameservers, in resolver order.
 }
 
 // Generate describes the rootfs and its static bind mounts.
@@ -65,7 +66,7 @@ func (p Params) Generate() (map[utils.AbsPath]crun.Mount, error) {
 		}
 		switch extension {
 		case ".read", ".write":
-			// Optional markers share the host CA trust material when present.
+			// Optional markers share host CA trust material and devices when present.
 			// The other /etc inputs are generated to avoid exposing host configuration.
 			switch strings.TrimSpace(string(source)) {
 			case "optional":

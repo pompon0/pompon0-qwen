@@ -84,34 +84,42 @@ func TestLauncherRejectsEndpointFlags(t *testing.T) {
 	}
 }
 
-func TestLocalnetFlag(t *testing.T) {
-	for _, arguments := range [][]string{
-		{"--localnet=192.168.1.50:11434,[fd12::50]:8000"},
-		{"qwen", "--localnet", "192.168.1.50:11434,[FD12::50]:8000"},
-		{"--localnet=192.168.1.50:11434,[fd12::50]:8000", "health-check"},
+func TestNetFlag(t *testing.T) {
+	for _, test := range []struct {
+		args []string
+		want string
+	}{
+		{nil, ""},
+		{[]string{"--net="}, ""},
+		{[]string{"--", "--net=public"}, ""},
+		{[]string{"--net=public"}, "public"},
+		{[]string{"--net=private"}, "private"},
+		{[]string{"--net=private,model.test:8000"}, "private,model.test:8000"},
+		{[]string{"--net=public,private,model.test:8000"}, "all"},
+		{[]string{"--net=private", "--net=public"}, "all"},
+		{[]string{"qwen", "--net", "[FD12::50]:8000,192.168.1.50:11434"}, "192.168.1.50:11434,[fd12::50]:8000"},
+		{[]string{"--net=Model.TEST:8000,192.168.1.50:11434"}, "192.168.1.50:11434,model.test:8000"},
+		{[]string{"--net=public,192.168.1.50:11434", "health-check", "--net=[::ffff:192.168.1.50]:11434,model.test:8000"}, "public,192.168.1.50:11434,model.test:8000"},
+		{[]string{"--net=192.168.1.50:11434", "--net="}, "192.168.1.50:11434"},
+		{[]string{"--net=all", "--net=public,model.test:8000"}, "all"},
+		{[]string{"--net=public,model.test:8000", "--net=all"}, "all"},
 	} {
-		got, err := parseArgs(arguments)
-		if err != nil || got.Localnet.String() != "192.168.1.50:11434,[fd12::50]:8000" {
-			t.Fatalf("localnet %v: %+v, %v", arguments, got, err)
+		got, err := parseArgs(test.args)
+		if err != nil || got.Net.String() != test.want {
+			t.Errorf("parseArgs(%v) gives network %q, %v, want %q", test.args, got.Net.String(), err, test.want)
 		}
 	}
-	got, err := parseArgs([]string{"--localnet=Model.TEST:8000,192.168.1.50:11434"})
-	if err != nil || got.Localnet.String() != "model.test:8000,192.168.1.50:11434" {
-		t.Fatalf("DNS localnet entry: %+v, %v", got, err)
-	}
-	for _, arguments := range [][]string{{}, {"--localnet="}, {"--", "--localnet=192.168.1.50:11434"}} {
-		got, err := parseArgs(arguments)
-		if err != nil || len(got.Localnet) != 0 {
-			t.Fatalf("unexpected localnet grant for %v: %+v, %v", arguments, got, err)
+	for _, value := range []string{
+		"none", "PUBLIC", "all:80", "PUBLIC:80", "private:80", "192.168.1.50", "192.168.1.0/24",
+		"http://192.168.1.50:8000", "192.168.1.50:0", "192.168.1.50:65536",
+		"[fe80::1%eth0]:8000", "public,", ",", " ", ":8000", "model.test:http",
+	} {
+		if _, err := parseArgs([]string{"--net", value}); err == nil {
+			t.Errorf("accepted invalid --net value %q", value)
 		}
 	}
-	for _, value := range []string{"192.168.1.50", "192.168.1.0/24", "http://192.168.1.50:8000", "192.168.1.50:0", "192.168.1.50:65536", "[fe80::1%eth0]:8000", "192.168.1.50:8000,", ",", " ", ":8000", "model.test:http"} {
-		if _, err := parseArgs([]string{"--localnet", value}); err == nil {
-			t.Errorf("accepted invalid localnet %q", value)
-		}
-	}
-	if _, err := parseArgs([]string{"--localnet"}); err == nil {
-		t.Fatal("accepted localnet without a value")
+	if _, err := parseArgs([]string{"--net"}); err == nil {
+		t.Fatal("accepted --net without a value")
 	}
 }
 
@@ -127,7 +135,7 @@ func TestLauncherHelp(t *testing.T) {
 	if strings.Contains(output.String(), internalCommand) {
 		t.Fatal("private protocol flags exposed in help")
 	}
-	for _, name := range []string{"qwen", "health-check", "help", "--qwen-version", "--localnet"} {
+	for _, name := range []string{"qwen", "health-check", "help", "--qwen-version", "--net"} {
 		if !strings.Contains(output.String(), name) {
 			t.Errorf("help is missing %s", name)
 		}

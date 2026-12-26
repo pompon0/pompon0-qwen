@@ -39,19 +39,12 @@ See the main README for the complete mount layout and cleanup behavior.
 The launcher runs crun directly with cgroups disabled. The crun and pasta
 runners use separate private directories for their runtime files.
 
-The launcher resolves endpoint names on the host and writes them to the
-sandbox's `/etc/hosts` before launch. The launcher installs the egress firewall
-and starts pasta before starting crun in that network namespace. Local
-network exceptions require the
-launcher's explicit comma-separated
-`--localnet host:port,...` flag. Literal IPs and DNS names are accepted; names are
-resolved on the host before the whitelist is constructed.
-Each listed port is allowed for both TCP and UDP.
-Qwen configuration and forwarded Qwen arguments never grant
-exceptions to the private address blocks.
-The blacklist uses fixed private/special-use ranges. The launcher does not
-inspect host addresses or routes and does not invoke `ip`; publicly routable
-host and LAN addresses follow the normal public-egress policy.
+The sandbox starts with its own localhost and no connection to the host
+network. Use `--net public` or `--net private` to allow one address class,
+`--net all` to allow both, or `--net host:port` to allow a TCP/UDP endpoint.
+Connected runs install the firewall and start pasta before crun. The launcher
+resolves endpoint names on the host and writes them to the sandbox's
+`/etc/hosts`. Qwen configuration and forwarded arguments cannot grant access.
 
 ## Before submitting
 

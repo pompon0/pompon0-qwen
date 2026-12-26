@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,9 +29,9 @@ type capabilityMask uint64
 var checkedCapabilities = [...]capabilityKind{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"}
 
 // runHealthCheck checks sandbox isolation, tool startup, and network access from inside the container.
-func runHealthCheck(ctx context.Context, canaryFilePath, qwenEntryPoint utils.AbsPath, output io.Writer) error {
+func runHealthCheck(ctx context.Context, request cmdHealthCheck, output io.Writer) error {
 	logger := loggerFromContext(ctx)
-	if _, err := os.Stat(canaryFilePath.String()); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(request.Canary.String()); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			return errors.New("FAIL: host canary visible")
 		}
@@ -83,7 +84,7 @@ func runHealthCheck(ctx context.Context, canaryFilePath, qwenEntryPoint utils.Ab
 		command []string
 	}{
 		{name: "Node.js", command: []string{executables.Node.String(), "--version"}},
-		{name: "Qwen", command: []string{executables.Node.String(), qwenEntryPoint.String(), "--version"}},
+		{name: "Qwen", command: []string{executables.Node.String(), qwenInstallPath.Join(request.EntryPoint).String(), "--version"}},
 	} {
 		cmd := exec.CommandContext(ctx, check.command[0], check.command[1:]...)
 		cmd.Stdout, cmd.Stderr = output, output
@@ -93,10 +94,10 @@ func runHealthCheck(ctx context.Context, canaryFilePath, qwenEntryPoint utils.Ab
 		logger.InfoContext(ctx, "version command succeeded", "tool", check.name)
 	}
 
-	if err := probeEgress(ctx, blockedProbeAddresses, publicProbeAddresses); err != nil {
+	if err := probeNetwork(ctx, request); err != nil {
 		return err
 	}
-	logger.InfoContext(ctx, "egress probe passed for blocked destinations and public TCP")
+	logger.InfoContext(ctx, "egress probe passed for the configured network policy")
 	return nil
 }
 
@@ -173,6 +174,35 @@ var publicProbeAddresses = []netip.AddrPort{
 	netip.MustParseAddrPort("[2606:4700:4700::1111]:443"),
 }
 
+// probeNetwork samples the egress expected for the selected --net permissions.
+func probeNetwork(ctx context.Context, request cmdHealthCheck) error {
+	if !request.AllowedPublic && !request.AllowedPrivate && len(request.Allowed) == 0 {
+		links, err := net.Interfaces()
+		if err != nil {
+			return fmt.Errorf("Interfaces(): %w", err)
+		}
+		for _, link := range links {
+			if link.Flags&net.FlagUp != 0 && link.Flags&net.FlagLoopback == 0 {
+				return fmt.Errorf("FAIL: interface %s is up in an offline sandbox", link.Name)
+			}
+		}
+	}
+	var blocked []netip.AddrPort
+	if !request.AllowedPrivate {
+		blocked = append(blocked, blockedProbeAddresses...)
+	}
+	var reachable []netip.AddrPort
+	if request.AllowedPublic {
+		reachable = publicProbeAddresses
+	} else {
+		blocked = append(blocked, publicProbeAddresses...)
+	}
+	blocked = slices.DeleteFunc(blocked, func(address netip.AddrPort) bool {
+		return slices.Contains(request.Allowed, address)
+	})
+	return probeEgress(ctx, blocked, reachable)
+}
+
 // probeTCP checks that a TCP connection can be established and closes it immediately.
 func probeTCP(ctx context.Context, address netip.AddrPort) error {
 	dialer := net.Dialer{Timeout: 8 * time.Second}
@@ -183,7 +213,8 @@ func probeTCP(ctx context.Context, address netip.AddrPort) error {
 	return connection.Close()
 }
 
-// probeEgress expects every blocked destination to be rejected and at least one allowed destination to be reachable.
+// probeEgress expects every blocked destination to be rejected and, if allowed
+// is nonempty, at least one allowed destination to be reachable.
 func probeEgress(ctx context.Context, blocked, allowed []netip.AddrPort) error {
 	for _, address := range blocked {
 		err := probeTCP(ctx, address)
@@ -193,6 +224,9 @@ func probeEgress(ctx context.Context, blocked, allowed []netip.AddrPort) error {
 		if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.EHOSTUNREACH) && !errors.Is(err, unix.ENETUNREACH) {
 			return fmt.Errorf("FAIL: blocked destination %s was not explicitly rejected: %w", address, err)
 		}
+	}
+	if len(allowed) == 0 {
+		return nil
 	}
 	var failures []error
 	// A host may have only one working address family. Accept public connectivity

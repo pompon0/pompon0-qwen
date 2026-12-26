@@ -25,19 +25,26 @@ type Config struct {
 	WorkingDirectory utils.AbsPath // Initial working directory inside the container.
 	HostTools        tools.Tools   // Host executables used to run the sandbox.
 	User             ns.User
-	Firewall         firewall.Firewall
-	EtcHosts         map[tcp.Host][]netip.Addr    // Resolved endpoints for the sandbox hosts file.
-	ExtraMounts      map[utils.AbsPath]crun.Mount // Additional rootfs entries keyed by container path.
+	Firewall         utils.Option[firewall.Firewall] // Unset leaves only loopback and skips pasta.
+	EtcHosts         map[tcp.Host][]netip.Addr       // Resolved endpoints for the sandbox hosts file.
+	ExtraMounts      map[utils.AbsPath]crun.Mount    // Additional rootfs entries keyed by container path.
 	Files            []*os.File
 }
 
 // Run prepares the container, applies the firewall, and reaps the workload before cleanup.
 // It starts cmd as supplied and waits for crun and pasta to clean up.
 func (config *Config) Run(ctx context.Context, cmd []string) error {
+	policy, connected := config.Firewall.Get()
 	params := rootfs.Params{
 		Home:  config.Home,
 		User:  config.User,
 		Hosts: config.EtcHosts,
+	}
+	if connected {
+		params.PublicDNS = []netip.Addr{
+			netip.MustParseAddr("1.1.1.1"),
+			netip.MustParseAddr("2606:4700:4700::1111"),
+		}
 	}
 	staticMounts, err := params.Generate()
 	if err != nil {
@@ -51,9 +58,6 @@ func (config *Config) Run(ctx context.Context, cmd []string) error {
 	if err != nil {
 		return fmt.Errorf("NewNetNS(): %w", err)
 	}
-	if err := config.Firewall.Install(ctx, netns); err != nil {
-		return err
-	}
 	// Executables and libraries come from read-only host mounts. Writes to the
 	// project, cache, and shared Qwen state persist.
 	container := &crun.CrunConfig{
@@ -65,6 +69,12 @@ func (config *Config) Run(ctx context.Context, cmd []string) error {
 		Environment:      config.Environment(),
 		Files:            config.Files,
 		NetNS:            netns,
+	}
+	if !connected {
+		return container.Run(ctx)
+	}
+	if err := policy.Install(netns); err != nil {
+		return err
 	}
 	return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
 		pasta := tools.NewPasta(config.HostTools.Pasta, netns)
