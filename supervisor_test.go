@@ -92,7 +92,7 @@ func testCrun(t *testing.T) (*crun.CrunConfig, bool) {
 	if _, err := workspace.MkdirAll(0o700); err != nil {
 		t.Fatal(err)
 	}
-	params := rootfs.Params{Home: "/workspace", User: user}
+	params := rootfs.Params{Home: "/workspace", User: user, Username: testUsername(t, user)}
 	mounts, err := params.Generate()
 	if err != nil {
 		t.Fatal(err)
@@ -377,11 +377,13 @@ func TestSandboxOffline(t *testing.T) {
 	if !ready {
 		return
 	}
+	username := testUsername(t, runtime.User)
 	config := &sandbox.Config{
 		Home:             "/workspace",
 		WorkingDirectory: "/workspace",
 		HostTools:        tools.Tools{Crun: runtime.Crun, Pasta: "/missing-pasta"},
 		User:             runtime.User,
+		Username:         username,
 		ExtraMounts:      map[utils.AbsPath]crun.Mount{"/workspace": runtime.Mounts["/workspace"]},
 		Files:            []*os.File{os.Stdin, os.Stdout, os.Stderr},
 	}
@@ -390,12 +392,13 @@ func TestSandboxOffline(t *testing.T) {
 		t.Fatal(tunErr)
 	}
 	cmd := []string{"/bin/bash", "-ec", `
+[[ $USER == "$2" && $LOGNAME == "$2" && $(id -un) == "$2" && $(id -gn) == "$2" ]]
 [[ $(awk -F: 'NR > 2 {gsub(/ /, "", $1); print $1}' /proc/net/dev) == lo ]]
 grep -q '127\.0\.0\.1' /proc/net/fib_trie
 if [[ $1 == true ]]; then [[ -c /dev/net/tun ]]; else [[ ! -e /dev/net/tun ]]; fi
 [[ -r /etc/resolv.conf ]]
 if grep -q '^nameserver' /etc/resolv.conf; then exit 1; fi
-`, "offline-probe", strconv.FormatBool(tunErr == nil)}
+`, "offline-probe", strconv.FormatBool(tunErr == nil), string(username)}
 	if err := config.Run(t.Context(), cmd); err != nil {
 		t.Fatal(err)
 	}

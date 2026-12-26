@@ -47,6 +47,7 @@ func TestCrunIntegration(t *testing.T) {
 	if !ready {
 		return
 	}
+	username := testUsername(t, user)
 	for _, test := range []struct {
 		name, network string
 		ipv4          bool
@@ -143,6 +144,7 @@ func TestCrunIntegration(t *testing.T) {
 				WorkingDirectory: hostConfig.WD(),
 				HostTools:        hostConfig.Tools(),
 				User:             user,
+				Username:         username,
 				Firewall: utils.Some(firewall.Firewall{
 					Allowed: allowed,
 				}),

@@ -25,6 +25,7 @@ var templates embed.FS
 type Params struct {
 	Home      utils.AbsPath // Home path rendered in /etc/passwd.
 	User      ns.User
+	Username  ns.Username
 	Hosts     map[tcp.Host][]netip.Addr
 	PublicDNS []netip.Addr // Public fallback nameservers, in resolver order.
 }
@@ -33,6 +34,9 @@ type Params struct {
 // It collects directories and symlinks from .empty and .symlink markers
 // and renders .tmpl files into inline files with the suffix removed.
 func (p Params) Generate() (map[utils.AbsPath]crun.Mount, error) {
+	if err := p.Username.Verify(); err != nil {
+		return nil, err
+	}
 	data, err := fs.Sub(templates, "data")
 	if err != nil {
 		return nil, fmt.Errorf("Sub(data): %w", err)

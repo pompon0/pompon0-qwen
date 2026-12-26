@@ -25,6 +25,7 @@ type Config struct {
 	WorkingDirectory utils.AbsPath // Initial working directory inside the container.
 	HostTools        tools.Tools   // Host executables used to run the sandbox.
 	User             ns.User
+	Username         ns.Username
 	Firewall         utils.Option[firewall.Firewall] // Unset leaves only loopback and skips pasta.
 	EtcHosts         map[tcp.Host][]netip.Addr       // Resolved endpoints for the sandbox hosts file.
 	ExtraMounts      map[utils.AbsPath]crun.Mount    // Additional rootfs entries keyed by container path.
@@ -36,9 +37,10 @@ type Config struct {
 func (config *Config) Run(ctx context.Context, cmd []string) error {
 	policy, connected := config.Firewall.Get()
 	params := rootfs.Params{
-		Home:  config.Home,
-		User:  config.User,
-		Hosts: config.EtcHosts,
+		Home:     config.Home,
+		User:     config.User,
+		Username: config.Username,
+		Hosts:    config.EtcHosts,
 	}
 	if connected {
 		params.PublicDNS = []netip.Addr{
@@ -104,7 +106,7 @@ func (c *Config) mounts(static map[utils.AbsPath]crun.Mount) (map[utils.AbsPath]
 	return mounts, nil
 }
 
-// Environment sets the container's HOME and inherits TERM, defaulting to xterm-256color.
+// Environment sets the container's account variables and inherits TERM, defaulting to xterm-256color.
 func (c *Config) Environment() map[string]string {
 	term, ok := os.LookupEnv("TERM")
 	if !ok {
@@ -112,8 +114,8 @@ func (c *Config) Environment() map[string]string {
 	}
 	return map[string]string{
 		"HOME":    c.Home.String(),
-		"USER":    "qwen",
-		"LOGNAME": "qwen",
+		"USER":    string(c.Username),
+		"LOGNAME": string(c.Username),
 		"PATH":    "/usr/bin",
 		"LANG":    "C.UTF-8",
 		"TERM":    term,

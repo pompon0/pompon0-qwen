@@ -215,7 +215,7 @@ its own network namespace and map its UID and GID there.
 
 The launcher renders `/etc/hosts` with localhost and endpoint entries,
 `/etc/hostname` with `qwen-box`, and minimal `/etc/passwd` and `/etc/group`
-entries for `qwen`. The sandbox uses glibc’s default lookup order, checking
+entries named after the caller’s host account. The sandbox uses glibc’s default lookup order, checking
 `/etc/hosts` first. Connected runs get public fallback resolvers in
 `/etc/resolv.conf`.
 The passwd entry and `HOME` use the resolved host home path. `/bin`, `/sbin`,
@@ -327,7 +327,7 @@ The launcher runs pasta separately with these options. [pasta manual](https://ma
 | Variable | Why qwen-box sets it |
 | --- | --- |
 | `HOME` | Points programs at the sandbox’s persistent home, mounted at the caller’s home path. |
-| `USER=qwen`, `LOGNAME=qwen` | Identify the workload user consistently with the generated passwd entry. |
+| `USER`, `LOGNAME` | Use the caller’s host username, matching the generated passwd entry. |
 | `PATH=/usr/bin` | Gives the workload a predictable executable search path through the read-only system mount. |
 | `LANG=C.UTF-8` | Gives programs a predictable UTF-8 locale. |
 | `TERM` | Preserves the caller’s terminal type and defaults to `xterm-256color` when unset. |

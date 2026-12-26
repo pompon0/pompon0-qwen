@@ -39,11 +39,13 @@ func TestSandboxMounts(t *testing.T) {
 }
 
 func TestEnvironmentAllowlist(t *testing.T) {
-	config := &Config{Home: "/container/home"}
+	config := &Config{Home: "/container/home", Username: "sandbox-user"}
 	const unrelated = "QWEN_BOX_TEST_UNRELATED"
 	for name, value := range map[string]string{
 		"HOME":    "/different-home",
 		"PATH":    "/untrusted",
+		"USER":    "untrusted",
+		"LOGNAME": "untrusted",
 		unrelated: "host value",
 	} {
 		t.Setenv(name, value)
@@ -55,6 +57,9 @@ func TestEnvironmentAllowlist(t *testing.T) {
 	env := config.Environment()
 	if env["HOME"] != config.Home.String() || env["PATH"] != "/usr/bin" || env["TERM"] != "xterm-256color" {
 		t.Fatal("sandbox paths or defaults were not applied")
+	}
+	if env["USER"] != string(config.Username) || env["LOGNAME"] != string(config.Username) {
+		t.Fatal("sandbox username was not applied")
 	}
 	if _, ok := env[unrelated]; ok {
 		t.Errorf("unexpected environment key %s", unrelated)

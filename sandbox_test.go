@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"testing"
 
@@ -10,8 +11,19 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
 
+func testUsername(t *testing.T, user ns.User) ns.Username {
+	t.Helper()
+	name, err := user.LookupUsername()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
 func TestMinimalRootfs(t *testing.T) {
-	params := rootfs.Params{Home: "/host/home", User: ns.GetUser()}
+	user := ns.GetUser()
+	username := testUsername(t, user)
+	params := rootfs.Params{Home: "/host/home", User: user, Username: username}
 	mounts, err := params.Generate()
 	if err != nil {
 		t.Fatal(err)
@@ -39,6 +51,14 @@ func TestMinimalRootfs(t *testing.T) {
 		mount, ok := mounts[path]
 		if !ok || !mount.File.IsPresent() || mount.Host.IsPresent() || mount.Symlink.IsPresent() || mount.Writable {
 			t.Errorf("expected a read-only file at %s, got %+v", path, mount)
+		}
+	}
+	for path, want := range map[utils.AbsPath]string{
+		"/etc/passwd": fmt.Sprintf("%s:x:%d:%d::/host/home:/usr/bin/bash\n", username, user.UID, user.GID),
+		"/etc/group":  fmt.Sprintf("%s:x:%d:\n", username, user.GID),
+	} {
+		if got := string(mounts[path].File.Or(nil)); got != want {
+			t.Errorf("%s = %q, want %q", path, got, want)
 		}
 	}
 	if _, ok := mounts["/etc/nsswitch.conf"]; ok {

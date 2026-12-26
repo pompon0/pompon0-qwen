@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"os/user"
 	"strconv"
 	"strings"
 )
@@ -13,6 +14,31 @@ import (
 // User holds a UID and GID as uint32, matching Linux's unsigned uid_t and gid_t.
 type User struct {
 	UID, GID uint32
+}
+
+// Username identifies an account by name in passwd and group files.
+type Username string
+
+// Verify rejects empty names and characters that would break account records.
+func (name Username) Verify() error {
+	if name == "" || strings.ContainsAny(string(name), ":\x00\r\n") {
+		return fmt.Errorf("invalid username %q", name)
+	}
+	return nil
+}
+
+// LookupUsername finds the account name for the UID through the system user database.
+func (u User) LookupUsername() (Username, error) {
+	uid := strconv.FormatUint(uint64(u.UID), 10)
+	account, err := user.LookupId(uid)
+	if err != nil {
+		return "", fmt.Errorf("LookupId(%s): %w", uid, err)
+	}
+	name := Username(account.Username)
+	if err := name.Verify(); err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
 // Verify rejects the all-bits-set ID that Linux reserves as the -1 sentinel.

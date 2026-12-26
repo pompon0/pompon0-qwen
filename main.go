@@ -132,6 +132,10 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if user.UID == 0 {
 		return errors.New("run as your ordinary host user, without sudo")
 	}
+	username, err := user.LookupUsername()
+	if err != nil {
+		return fmt.Errorf("LookupUsername(): %w", err)
+	}
 	hostConfig, err := host.DiscoverConfig(ctx)
 	if err != nil {
 		return err
@@ -237,6 +241,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		WorkingDirectory: hostConfig.WD(),
 		HostTools:        hostConfig.Tools(),
 		User:             user,
+		Username:         username,
 		Firewall:         networkFirewall,
 		EtcHosts:         hosts,
 		ExtraMounts:      mounts,
