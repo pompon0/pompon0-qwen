@@ -216,6 +216,30 @@ func TestCrunWorkloadExitStatus(t *testing.T) {
 	}
 }
 
+func TestCrunInitErrorReportsContainerOrigin(t *testing.T) {
+	config, ready := testCrun(t)
+	if !ready {
+		return
+	}
+	stderr, err := os.Create(testTempDir(t).Join("stderr").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stderr.Close() })
+	config.Files[2] = stderr
+	testContainerInit(t, config, cmdContainer{Workload: utils.Some([]commandArg{"/missing-workload"})})
+	if err := config.Run(t.Context()); err == nil {
+		t.Fatal("container started a missing workload")
+	}
+	output, err := os.ReadFile(stderr.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(output), "origin=container") || !strings.Contains(string(output), "Start(workload)") {
+		t.Fatalf("container error log missing its origin or cause: %s", output)
+	}
+}
+
 func TestCrunSandboxAndStdio(t *testing.T) {
 	config, ready := testCrun(t)
 	if !ready {

@@ -45,7 +45,7 @@ requires an OpenAI-compatible endpoint. The
 entries. An empty list leaves the sandbox with only its own localhost.
 Connected runs install the firewall and start pasta before crun. The launcher
 resolves endpoint names on the host and writes them to the sandbox's
-`/etc/hosts`. Qwen configuration and forwarded arguments cannot grant access.
+`/etc/hosts`. The sandbox network list controls access.
 
 ## Before submitting
 

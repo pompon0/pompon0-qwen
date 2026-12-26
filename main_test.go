@@ -22,23 +22,18 @@ func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
 	}
 }
 
-func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
+func TestLauncherParsing(t *testing.T) {
 	for _, test := range []struct {
 		args        []string
 		sandbox     settings.Name
 		help        bool
 		healthCheck bool
-		forwarded   []string
 	}{
 		{args: []string{"work"}, sandbox: "work"},
 		{args: []string{"qwen"}, sandbox: "qwen"},
 		{args: []string{"help"}, sandbox: "help"},
 		{args: []string{"health-check"}, sandbox: "health-check"},
 		{args: []string{"internal"}, sandbox: "internal"},
-		{args: []string{"work", "--", "--model", "local"}, sandbox: "work", forwarded: []string{"--model", "local"}},
-		{args: []string{"work", "--", "--model=local", "--new-qwen-option", "value", "--", "health-check"}, sandbox: "work", forwarded: []string{"--model=local", "--new-qwen-option", "value", "--", "health-check"}},
-		{args: []string{"work", "--", "--", "--help", "--health-check", "--internal"}, sandbox: "work", forwarded: []string{"--", "--help", "--health-check", "--internal"}},
-		{args: []string{"work", "--", "-h"}, sandbox: "work", forwarded: []string{"-h"}},
 		{args: []string{"--help"}, help: true},
 		{args: []string{"-h"}, help: true},
 		{args: []string{"--health-check", "--help"}, help: true, healthCheck: true},
@@ -47,11 +42,11 @@ func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
 	} {
 		original := slices.Clone(test.args)
 		got, err := parseArgs(test.args)
-		if err != nil || got.Help != test.help || got.HealthCheck != test.healthCheck || got.Sandbox != test.sandbox || !slices.Equal(got.Arguments, test.forwarded) {
+		if err != nil || got.Help != test.help || got.HealthCheck != test.healthCheck || got.Sandbox != test.sandbox {
 			t.Errorf("parse %v: got %v, %v", test.args, got, err)
 		}
 		if !slices.Equal(original, test.args) {
-			t.Fatal("parser modified forwarded input")
+			t.Fatal("parser modified its input")
 		}
 	}
 }
@@ -73,15 +68,11 @@ func TestLauncherRejectsEndpointFlags(t *testing.T) {
 			}
 		}
 	}
-	forwarded := []string{"--model=other", "--auth-type=anthropic", "--openai-base-url=other", "--qwen-version=other"}
-	got, err := parseArgs(append([]string{"work", "--"}, forwarded...))
-	if err != nil || !slices.Equal(got.Arguments, forwarded) || got.Version != "latest" {
-		t.Fatalf("Qwen arguments affected launcher options: %+v, %v", got, err)
-	}
 	for _, arguments := range [][]string{
 		{"--model"}, {"--auth-type"}, {"--openai-base-url"},
 		{"--unknown-qwen-flag=value"}, {"--prompt", "hello"},
 		{"work", "prompt"}, {"--health-check", "work", "--", "--model=other"},
+		{"work", "--", "--model=other"}, {"work", "--", "--help"}, {"work", "--", "prompt"},
 	} {
 		if _, err := parseArgs(arguments); err == nil {
 			t.Errorf("accepted invalid launcher arguments %v", arguments)
@@ -116,10 +107,8 @@ func TestLauncherHelp(t *testing.T) {
 			t.Errorf("misleading launcher help: %s", output.String())
 		}
 	}
-	for _, instruction := range []string{"qwen-box [options] SANDBOX", "forwarded to Qwen Code unchanged"} {
-		if !strings.Contains(output.String(), instruction) {
-			t.Errorf("help is missing %q: %s", instruction, output.String())
-		}
+	if !strings.Contains(output.String(), "Usage:\n  qwen-box [options] SANDBOX\n\nOptions:") {
+		t.Errorf("unexpected launcher usage: %s", output.String())
 	}
 }
 
@@ -128,19 +117,17 @@ func TestQwenVersionSelection(t *testing.T) {
 		arguments   []string
 		version     tools.NPMVersion
 		healthCheck bool
-		forwarded   []string
 	}{
 		{arguments: []string{"work"}, version: "latest"},
 		{arguments: []string{"--qwen-version", "0.26.1", "work"}, version: "0.26.1"},
-		{arguments: []string{"--qwen-version=nightly", "work", "--", "--model", "local"}, version: "nightly", forwarded: []string{"--model", "local"}},
-		{arguments: []string{"--qwen-version", "0.26.1", "work", "--", "--prompt", "--qwen-version=other"}, version: "0.26.1", forwarded: []string{"--prompt", "--qwen-version=other"}},
+		{arguments: []string{"--qwen-version=nightly", "work"}, version: "nightly"},
 		{arguments: []string{"--qwen-version", "0.26.1", "--health-check", "work"}, version: "0.26.1", healthCheck: true},
 	} {
 		args, err := parseArgs(test.arguments)
 		if err != nil {
 			t.Fatalf("arguments %v: %v", test.arguments, err)
 		}
-		if args.Version != test.version || args.HealthCheck != test.healthCheck || !slices.Equal(args.Arguments, test.forwarded) {
+		if args.Version != test.version || args.HealthCheck != test.healthCheck {
 			t.Errorf("arguments %v: got %+v", test.arguments, args)
 		}
 	}
@@ -206,6 +193,7 @@ func TestSandboxSupervisorParsesArguments(t *testing.T) {
 	}{
 		{args: []string{"--health-check", "--help"}, want: "Usage: qwen-box [options] --health-check SANDBOX"},
 		{args: []string{"--unknown-launcher-option"}, want: "unknown flag: --unknown-launcher-option", fail: true},
+		{args: []string{"--unknown-launcher-option\nadditional detail"}, want: "unknown flag: --unknown-launcher-option\nadditional detail", fail: true},
 	} {
 		cmd, input, err := sandboxSupervisor(t.Context(), test.args)
 		if err != nil {
@@ -218,6 +206,9 @@ func TestSandboxSupervisorParsesArguments(t *testing.T) {
 		}
 		if (err != nil) != test.fail || !strings.Contains(string(output), test.want) {
 			t.Errorf("sandbox arguments %q: %v, output %q, want %q", test.args, err, output, test.want)
+		}
+		if test.fail && !strings.Contains(string(output), "origin=launcher") {
+			t.Errorf("launcher error log missing its origin: %s", output)
 		}
 	}
 }

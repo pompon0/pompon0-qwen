@@ -100,13 +100,24 @@ func (t Tools) InstallNPMPackage(ctx context.Context, pkg NPMPackage) (installat
 	// Ask npm which executable it installed without running the package on the host.
 	lookup := "command -v -- '" + strings.ReplaceAll(pkg.Bin, "'", `'\''`) + "'"
 	spec := pkg.Name + "@" + release
-	cmd := exec.CommandContext(ctx, t.NPM.String(), "exec", "--prefix", directory.String(),
-		"--global=false", "--ignore-scripts", "--yes", "--prefer-offline",
-		"--package", spec, "--call", lookup)
-	cmd.Dir = directory.String()
 	var diagnostics bytes.Buffer
-	cmd.Stderr = &diagnostics
-	output, err := cmd.Output()
+	runNPMExec := func(extraArgs ...string) ([]byte, error) {
+		args := []string{"exec", "--prefix", directory.String(), "--global=false", "--ignore-scripts", "--yes",
+			"--package", spec, "--call", lookup}
+		cmd := exec.CommandContext(ctx, t.NPM.String(), append(args, extraArgs...)...)
+		cmd.Dir = directory.String()
+		diagnostics.Reset()
+		cmd.Stderr = &diagnostics
+		return cmd.Output()
+	}
+	output, err := runNPMExec("--offline")
+	// Offline npm exec can report ETARGET when the cached metadata predates the release.
+	if err != nil && ctx.Err() == nil {
+		message := diagnostics.String()
+		if strings.Contains(message, "code ENOTCACHED") || strings.Contains(message, "code ETARGET") {
+			output, err = runNPMExec()
+		}
+	}
 	if err != nil {
 		return NPMInstallation{}, fmt.Errorf("npm exec(%s): %w\n%s", spec, err, strings.TrimSpace(diagnostics.String()))
 	}

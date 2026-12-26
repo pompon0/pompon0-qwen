@@ -5,6 +5,14 @@ import (
 	"log/slog"
 )
 
+type logOrigin string
+
+const (
+	hostLogOrigin      logOrigin = "host"
+	launcherLogOrigin  logOrigin = "launcher"
+	containerLogOrigin logOrigin = "container"
+)
+
 type loggerContextKey struct{}
 
 // withLogger sets the logger for this invocation and its child contexts.

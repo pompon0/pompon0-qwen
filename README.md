@@ -60,7 +60,7 @@ marker is needed.
 
 ## Usage and configuration
 
-* `qwen-box [options] SANDBOX [-- arguments...]` launches a named sandbox and forwards arguments after `--` to Qwen.
+* `qwen-box [options] SANDBOX` launches Qwen in a named sandbox.
 * `qwen-box --health-check SANDBOX` checks the selected sandbox's isolation and the installed Qwen version.
 * `qwen-box --help` prints help without starting the sandbox.
 * `--qwen-version VERSION` selects a published npm version or dist-tag.
@@ -88,16 +88,6 @@ resolved when settings load. Runs of the same sandbox keep its state and caches.
 Quote sandbox names and string values that look like YAML booleans or numbers,
 such as `"on"` or `"001"`.
 
-Launcher flags go before `--`. Arguments after `--` are forwarded unchanged
-and cannot change the firewall. The sandbox name is required when launching
-Qwen or running a health check.
-
-```sh
-qwen-box work -- --prompt "Review this repository"
-qwen-box work -- --help  # Qwen help
-qwen-box --help          # launcher help
-```
-
 ### Qwen version and installation
 
 The default version is `latest`. Select a specific release or npm dist-tag at startup:
@@ -115,8 +105,7 @@ launch. The launcher mounts only the selected installation read-only at
 `/opt/qwen-code` and starts its entry point directly with Node.js.
 
 Tool caches persist in the sandbox's writable home. Downloads are subject to
-the egress firewall. The launcher starts Qwen in the project working directory
-and forwards its arguments.
+the egress firewall. The launcher starts Qwen in the project working directory.
 
 ### Qwen configuration and sign-in
 
@@ -208,8 +197,7 @@ interface. Loopback connections stay within the sandbox.
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |
 
 The launcher registers its flags with `pflag` and uses the sole positional
-argument as the sandbox name. It forwards arguments after `--` to Qwen
-without inspecting them.
+argument as the sandbox name.
 The launcher is mounted read-only inside every sandbox for health checks.
 
 ## Isolation boundary

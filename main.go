@@ -58,12 +58,22 @@ func exitCode(err error) (int, bool) {
 func main() {
 	ctx := context.Background()
 	arguments := os.Args[1:]
-	if len(arguments) != 0 && arguments[0] == internalFlag {
+	internal := len(arguments) != 0 && arguments[0] == internalFlag
+	origin := hostLogOrigin
+	if internal {
+		origin = launcherLogOrigin
+		// Only the container init runs as PID 1. The setup supervisor shares the host PID namespace.
+		if os.Getpid() == 1 {
+			origin = containerLogOrigin
+		}
+	}
+	slog.SetDefault(slog.Default().With("origin", origin))
+	if internal {
 		// Keep newly created files and directories private. Child processes inherit the mask.
 		syscall.Umask(0o077)
 		status, err := runInternal(ctx)
 		if err != nil {
-			slog.Error("sandbox failed", slog.Any("error", err))
+			slog.ErrorContext(ctx, err.Error())
 			var ok bool
 			if status, ok = exitCode(err); !ok {
 				status = 1
@@ -85,7 +95,7 @@ func main() {
 		case *exec.ExitError, signalError:
 			os.Exit(code)
 		}
-		slog.Error("sandbox failed", slog.Any("error", err))
+		slog.ErrorContext(ctx, err.Error())
 		os.Exit(code)
 	}
 }
@@ -197,7 +207,6 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	} else {
 		entryPoint := qwenInstallPath.Join(installation.EntryPoint)
 		cmd := append([]string{hostConfig.Tools().Node.String(), entryPoint.String()}, flags...)
-		cmd = append(cmd, args.Arguments...)
 		request.Workload = utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))
 	}
 	input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
@@ -227,7 +236,8 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 
 // runHealthCheckCommand runs the probe inside the workload container.
 func runHealthCheckCommand(ctx context.Context, request cmdHealthCheck) error {
-	ctx = withLogger(ctx, slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})))
+	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})).With("origin", containerLogOrigin)
+	ctx = withLogger(ctx, logger)
 	return runHealthCheck(ctx, request, os.Stdout)
 }
 
@@ -270,10 +280,9 @@ type Args struct {
 	HealthCheck bool
 	Version     tools.NPMVersion
 	Sandbox     settings.Name
-	Arguments   []string
 }
 
-// parseArgs separates launcher options from the opaque Qwen arguments after --.
+// parseArgs reads launcher options and the sandbox name.
 func parseArgs(arguments []string) (Args, error) {
 	result := Args{Version: "latest"}
 	flags := pflag.NewFlagSet("qwen-box", pflag.ContinueOnError)
@@ -281,34 +290,24 @@ func parseArgs(arguments []string) (Args, error) {
 	flags.Var(&result.Version, "qwen-version", "Qwen npm version or dist-tag")
 	flags.BoolVarP(&result.Help, "help", "h", false, "Show launcher help")
 	flags.BoolVar(&result.HealthCheck, "health-check", false, "Check sandbox isolation and Qwen installation")
-	// The first -- separates launcher options from opaque Qwen arguments.
-	var forwarded []string
-	if separator := slices.Index(arguments, "--"); separator >= 0 {
-		forwarded = slices.Clone(arguments[separator+1:])
-		arguments = arguments[:separator]
-	}
 	if err := flags.Parse(arguments); err != nil {
 		return Args{}, fmt.Errorf("parse launcher flags: %w", err)
 	}
 	if result.Help {
 		return result, nil
 	}
-	if result.HealthCheck && len(forwarded) > 0 {
-		return Args{}, errors.New("--health-check accepts no Qwen arguments after --")
-	}
 	positionals := flags.Args()
 	if len(positionals) == 0 {
 		return Args{}, errors.New("sandbox name is required")
 	}
 	if len(positionals) > 1 {
-		return Args{}, errors.New("expected one sandbox name. Qwen arguments must follow --")
+		return Args{}, errors.New("expected one sandbox name")
 	}
 	name, err := settings.ParseName(positionals[0])
 	if err != nil {
 		return Args{}, err
 	}
 	result.Sandbox = name
-	result.Arguments = forwarded
 	return result, nil
 }
 
@@ -317,15 +316,13 @@ func printHelp(output io.Writer, healthCheck bool) error {
 	text := `Run Qwen Code in a rootless Linux sandbox from a Git repository.
 
 Usage:
-  qwen-box [options] SANDBOX [-- arguments...]
-  qwen-box [options] --health-check SANDBOX
+  qwen-box [options] SANDBOX
 
 Options:
   --qwen-version VERSION  Qwen npm version or dist-tag (default latest)
   --health-check          Check sandbox isolation and Qwen installation
   -h, --help              Show launcher help
 
-Arguments after -- are forwarded to Qwen Code unchanged, including -h/--help.
 Define each sandbox in ` + settings.DefaultPath + `. Its network list accepts
 public, private, all, and TCP/UDP host:port endpoints. Omit the list to run offline.
 
