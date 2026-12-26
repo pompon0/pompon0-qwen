@@ -205,13 +205,18 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if err != nil {
 		return err
 	}
+	launchDevpts, err := readDevptsFilesystemID()
+	if err != nil {
+		return fmt.Errorf("readDevptsFilesystemID(launcher): %w", err)
+	}
 	request := cmdContainer{
 		DryRun: args.DryRun,
 		Session: qwenSessionConfig{
-			Canary:     canary,
-			EntryPoint: installation.EntryPoint,
-			Selected:   selected,
-			Policy:     policy,
+			Canary:       canary,
+			EntryPoint:   installation.EntryPoint,
+			LaunchDevpts: launchDevpts,
+			Selected:     selected,
+			Policy:       policy,
 		},
 	}
 	input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})

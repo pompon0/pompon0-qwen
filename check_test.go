@@ -81,6 +81,16 @@ func TestProbeWritableDirectoryCleansUp(t *testing.T) {
 	}
 }
 
+func TestVerifyTerminalIsolationRejectsSharedDevpts(t *testing.T) {
+	launchDevpts, err := readDevptsFilesystemID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyTerminalIsolation(launchDevpts); err == nil || !strings.Contains(err.Error(), "shares the launcher's devpts filesystem") {
+		t.Fatalf("verifyTerminalIsolation() = %v, want shared devpts error", err)
+	}
+}
+
 func TestProbeEgress(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

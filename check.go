@@ -30,6 +30,7 @@ const sandboxLauncherPath utils.AbsPath = "/opt/qwen-box"
 
 type capabilityKind string
 type capabilityMask uint64
+type devptsFilesystemID uint64
 
 var checkedCapabilities = [...]capabilityKind{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"}
 
@@ -61,6 +62,11 @@ func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheck
 		return healthCheckResult{}, err
 	}
 	log.Printf("all sandbox capability masks are empty")
+
+	if err := verifyTerminalIsolation(session.LaunchDevpts); err != nil {
+		return healthCheckResult{}, fmt.Errorf("verifyTerminalIsolation(): %w", err)
+	}
+	log.Printf("sandbox terminal filesystem is isolated")
 
 	if err := probeNSCreation(ctx); err != nil {
 		return healthCheckResult{}, err
@@ -105,6 +111,48 @@ func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheck
 	}
 	log.Printf("model endpoint returned %d models %q", len(models), models)
 	return healthCheckResult{node: executables.Node, models: models}, nil
+}
+
+// readDevptsFilesystemID reads st_dev, which identifies the filesystem containing /dev/pts.
+func readDevptsFilesystemID() (devptsFilesystemID, error) {
+	const path = "/dev/pts"
+	var filesystem unix.Statfs_t
+	if err := unix.Statfs(path, &filesystem); err != nil {
+		return 0, fmt.Errorf("Statfs(%s): %w", path, err)
+	}
+	if filesystem.Type != unix.DEVPTS_SUPER_MAGIC {
+		return 0, errors.New("/dev/pts must be a devpts filesystem")
+	}
+	var stat unix.Stat_t
+	if err := unix.Stat(path, &stat); err != nil {
+		return 0, fmt.Errorf("Stat(%s): %w", path, err)
+	}
+	return devptsFilesystemID(stat.Dev), nil
+}
+
+func verifyTerminalIsolation(launchDevpts devptsFilesystemID) error {
+	sandboxDevpts, err := readDevptsFilesystemID()
+	if err != nil {
+		return err
+	}
+	if sandboxDevpts == launchDevpts {
+		return fmt.Errorf("sandbox /dev/pts shares the launcher's devpts filesystem (st_dev=%d)", sandboxDevpts)
+	}
+	// crun requests a console when both input and output are terminals.
+	stdin := int(os.Stdin.Fd())
+	_, stdinErr := unix.IoctlGetTermios(stdin, unix.TCGETS)
+	_, stdoutErr := unix.IoctlGetTermios(int(os.Stdout.Fd()), unix.TCGETS)
+	if stdinErr != nil || stdoutErr != nil {
+		return nil
+	}
+	var terminal unix.Stat_t
+	if err := unix.Fstat(stdin, &terminal); err != nil {
+		return fmt.Errorf("Fstat(container console): %w", err)
+	}
+	if devptsFilesystemID(terminal.Dev) != sandboxDevpts {
+		return fmt.Errorf("container console (st_dev=%d) is outside the sandbox's /dev/pts (st_dev=%d)", terminal.Dev, sandboxDevpts)
+	}
+	return nil
 }
 
 func modelsURL(endpoint string) (url.URL, error) {

@@ -72,10 +72,11 @@ func (r cmdLauncher) Verify() error {
 }
 
 type qwenSessionConfig struct {
-	Canary     utils.AbsPath // The host canary should be absent inside the container.
-	EntryPoint string
-	Selected   *settings.Sandbox
-	Policy     firewall.Firewall
+	Canary       utils.AbsPath // The host canary should be absent inside the container.
+	EntryPoint   string
+	LaunchDevpts devptsFilesystemID
+	Selected     *settings.Sandbox
+	Policy       firewall.Firewall
 }
 
 // Verify checks the host canary, Qwen entry point, and endpoint and network settings.
@@ -88,6 +89,9 @@ func (r qwenSessionConfig) Verify() error {
 	}
 	if r.Selected == nil {
 		return fmt.Errorf("Qwen session requires a selected sandbox")
+	}
+	if r.LaunchDevpts == 0 {
+		return fmt.Errorf("Qwen session requires the launcher's devpts filesystem ID")
 	}
 	if _, err := modelsURL(r.Selected.Endpoint); err != nil {
 		return err

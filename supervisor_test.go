@@ -293,6 +293,10 @@ if (process.argv[2] === "--version") {
 `))}
 	request.Session.Canary = canary
 	request.Session.EntryPoint = entryPoint
+	request.Session.LaunchDevpts, err = readDevptsFilesystemID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	request.Session.Selected.Endpoint = testModelEndpoint(t, config.NetNS)
 	request.Session.Selected.APIKey = utils.Some("test-key")
 	config.Cmd = containerInitCommand()

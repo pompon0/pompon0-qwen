@@ -174,7 +174,7 @@ func TestCmdInternalVerify(t *testing.T) {
 	launcher := utils.Some(cmdLauncher{})
 	session := qwenSessionConfig{
 		Canary: "/tmp/host-canary", EntryPoint: "bin/qwen",
-		Selected: &settings.Sandbox{Endpoint: "http://model.test/v1"},
+		Selected: &settings.Sandbox{Endpoint: "http://model.test/v1"}, LaunchDevpts: 123,
 	}
 	for _, test := range []struct {
 		name    string
@@ -201,6 +201,7 @@ func TestContainerConfigurationRoundTrip(t *testing.T) {
 		DryRun: true,
 		Session: qwenSessionConfig{
 			Canary: "/tmp/host-canary", EntryPoint: "bin/qwen",
+			LaunchDevpts: 123,
 			Selected: &settings.Sandbox{
 				Home: "/home/sandbox", Endpoint: "https://model.test/v1",
 				Model: utils.Some("model-a"), APIKey: utils.Some("test-key"),
