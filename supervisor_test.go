@@ -266,7 +266,7 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 [[ $(readlink /proc/self/ns/net) == "$EXPECTED_NETNS" ]]
 [[ -d /sys/devices ]]
 [[ $PPID == 1 ]]
-grep -zFxq internal /proc/1/cmdline
+grep -zFxq -- --internal /proc/1/cmdline
 [[ -d "$HOME/.qwen" ]]
 printf settings > "$HOME/.qwen/settings.json"
 [[ $(hostname) == qwen-box ]]
@@ -316,7 +316,7 @@ printf diagnostic >&2
 			t.Errorf("%s = %q, %v, want %q", stream.file.Name(), data, err, stream.want)
 		}
 	}
-	if data, err := os.ReadFile(workspace.Join(".qwen/settings.json").String()); err != nil || string(data) != "settings" {
+	if data, err := workspace.Join(".qwen/settings.json").ReadFile(); err != nil || string(data) != "settings" {
 		t.Fatalf("Qwen configuration did not persist: %q, %v", data, err)
 	}
 	result, err := workspace.Join("result").Lstat()
@@ -535,7 +535,7 @@ printf '%s' "$line" > result
 	if err := config.Run(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if data, err := os.ReadFile(config.Mounts["/workspace"].Host.OrPanic("missing workspace host path").Join("result").String()); err != nil || string(data) != "interactive input" {
+	if data, err := config.Mounts["/workspace"].Host.OrPanic("missing workspace host path").Join("result").ReadFile(); err != nil || string(data) != "interactive input" {
 		t.Fatalf("interactive input = %q, %v", data, err)
 	}
 }

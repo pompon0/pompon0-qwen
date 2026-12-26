@@ -15,11 +15,10 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 )
 
-// workspaceMounts prepares the persistent home and Qwen state at ~/.cache/qwen-box
-// and mounts the home alongside the project. The shared home survives the run.
-func workspaceMounts(config *host.Config, extra map[utils.AbsPath]crun.Mount) (map[utils.AbsPath]crun.Mount, error) {
+// workspaceMounts prepares the named sandbox's persistent home and Qwen state
+// and mounts the home alongside the project.
+func workspaceMounts(config *host.Config, sandboxHome utils.AbsPath, extra map[utils.AbsPath]crun.Mount) (map[utils.AbsPath]crun.Mount, error) {
 	home, project := config.Home(), config.Project()
-	sandboxHome := home.Join(".cache/qwen-box")
 	if sandboxHome.Overlap(project) {
 		return nil, fmt.Errorf("sandbox home %s overlaps the project %s", sandboxHome, project)
 	}
@@ -83,7 +82,7 @@ func rootNamespaceAttrs(user ns.User, flags uintptr) (*syscall.SysProcAttr, erro
 // sandboxSupervisor passes the caller's IDs and arguments as JSON on FD 3.
 func sandboxSupervisor(ctx context.Context, arguments []string) (*exec.Cmd, *os.File, error) {
 	user := ns.GetUser()
-	cmd, err := sandboxProcess(ctx, user, []string{internalCommand})
+	cmd, err := sandboxProcess(ctx, user, []string{internalFlag})
 	if err != nil {
 		return nil, nil, err
 	}

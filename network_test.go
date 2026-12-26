@@ -31,12 +31,12 @@ func TestNetHostnameResolution(t *testing.T) {
 		t.Fatal("localhost resolved to no addresses")
 	}
 
-	var setting Net
 	duplicate := netip.AddrPortFrom(addresses[0], 8000)
-	if err := setting.Set("LocalHost:8000,LOCALHOST:9000," + duplicate.String()); err != nil {
-		t.Fatal(err)
-	}
-	resolved, hosts, err := setting.Resolve(ctx)
+	resolved, hosts, err := resolveEndpoints(ctx, []tcp.HostPort{
+		{Hostname: "localhost", Port: 8000},
+		{Hostname: "localhost", Port: 9000},
+		{Hostname: tcp.Host(duplicate.Addr().String()), Port: duplicate.Port()},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,14 +64,13 @@ func TestNetResolutionFailureDiscardsWhitelist(t *testing.T) {
 		{name: "newline in hostname", hostname: "z\ninvalid.test"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var setting Net
-			endpoint := tcp.HostPort{Hostname: test.hostname, Port: 9000}
-			if err := setting.Set("localhost:8000," + endpoint.String()); err != nil {
-				t.Fatal(err)
+			endpoints := []tcp.HostPort{
+				{Hostname: "localhost", Port: 8000},
+				{Hostname: test.hostname, Port: 9000},
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			resolved, hosts, err := setting.Resolve(ctx)
+			resolved, hosts, err := resolveEndpoints(ctx, endpoints)
 			if err == nil || errors.Is(err, context.DeadlineExceeded) || len(resolved) != 0 || len(hosts) != 0 {
 				t.Fatalf("invalid hostname must fail resolution without partial results: %v, %v, %v", resolved, hosts, err)
 			}

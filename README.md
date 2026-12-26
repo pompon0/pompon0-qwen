@@ -44,8 +44,8 @@ connection. [Pasta architecture](https://passt.top/passt/about/#pasta)
 
 ```sh
 cd /path/to/project
-qwen-box health-check
-qwen-box --net public
+qwen-box --health-check work
+qwen-box work
 ```
 
 The nearest `.git` directory or file selects the repository subtree. The project
@@ -60,23 +60,39 @@ marker is needed.
 
 ## Usage and configuration
 
-* `qwen-box [options] [qwen] [-- arguments...]` forwards arguments after `--` to Qwen.
-* `qwen-box health-check` tests filesystem, privileges, networking, and installation/execution of the selected Qwen version.
-* `qwen-box help` prints help without starting the sandbox.
-* `--qwen-version VERSION` selects a published npm version or dist-tag; put it before `--`.
-* `--net public,host:port,...` selects allowed network destinations. Omit it for a sandbox with only localhost.
+* `qwen-box [options] SANDBOX [-- arguments...]` launches a named sandbox and forwards arguments after `--` to Qwen.
+* `qwen-box --health-check SANDBOX` checks the selected sandbox's isolation and the installed Qwen version.
+* `qwen-box --help` prints help without starting the sandbox.
+* `--qwen-version VERSION` selects a published npm version or dist-tag.
 
-Launcher flags may appear before or after the optional mode, but must precede
-`--`. The launcher recognizes `--qwen-version`, `--net`, and `--help`/`-h`. Model and
-endpoint flags belong to Qwen and must follow `--`. Unknown launcher flags and
-extra positional arguments before `--` are rejected. Arguments after `--` are
-forwarded unchanged and cannot select a launcher mode or change the endpoint
-used to configure the firewall.
+Define your sandboxes in `~/.config/qwen-box/settings.yaml`:
+
+```yaml
+sandboxes:
+  work:
+    network: [public]
+  local:
+    network: ["ollama.lan:11434"]
+    endpoint: http://ollama.lan:11434/v1
+    model: qwen3:8b
+  offline: {}
+```
+
+Each sandbox has a writable home on the host at
+`~/.cache/qwen-box/<sandbox name>` by default. To use a different backing
+directory, set `home` in that sandbox's entry to an absolute path or a path
+starting with `~/`. Runs of the same sandbox keep its state and caches.
+Quote sandbox names and string values that look like YAML booleans or numbers,
+such as `"on"` or `"001"`.
+
+Launcher flags go before `--`. Arguments after `--` are forwarded unchanged
+and cannot change the firewall. The sandbox name is required when launching
+Qwen or running a health check.
 
 ```sh
-qwen-box -- --prompt "Review this repository"
-qwen-box -- --help  # Qwen help
-qwen-box --help     # launcher help
+qwen-box work -- --prompt "Review this repository"
+qwen-box work -- --help  # Qwen help
+qwen-box --help          # launcher help
 ```
 
 ### Qwen version and installation
@@ -84,10 +100,9 @@ qwen-box --help     # launcher help
 The default version is `latest`. Select a specific release or npm dist-tag at startup:
 
 ```sh
-qwen-box                              # latest
-qwen-box --qwen-version 0.26.1         # specific release
-qwen-box --net public --qwen-version latest qwen -- --model your-model
-qwen-box --qwen-version 0.26.1 health-check
+qwen-box work                              # latest
+qwen-box --qwen-version 0.26.1 work         # specific release
+qwen-box --qwen-version 0.26.1 --health-check work
 ```
 
 Before starting the sandbox, the launcher uses `npm exec` to prepare the
@@ -100,17 +115,25 @@ Tool caches persist in the sandbox's writable home. Downloads are subject to
 the egress firewall. The launcher starts Qwen in the project working directory
 and forwards its arguments.
 
-### Qwen configuration
+### Qwen configuration and sign-in
 
-Configure Qwen and sign in from inside qwen-box. The launcher creates
-`~/.cache/qwen-box/.qwen` on the host before starting the container.
+Each sandbox can select a `model` and an OpenAI-compatible `endpoint`.
+When setting an endpoint, give its API base URL (usually ending
+in `/v1`) and the model ID it serves. The launcher passes them to Qwen as
+`--openai-base-url` and `--model`, with `--auth-type openai` for a configured
+endpoint. Relaunch the sandbox to apply changes to the YAML file.
 
-- Sandbox settings, sessions, and credentials persist across launches in the
-  host's `~/.cache/qwen-box/.qwen`. Manual Qwen runs use the host's own
-  `~/.qwen`.
-- Use `--net public` for a public model provider or `--net host:port` for a specific model endpoint.
-- The sandbox `.qwen` directory must be a directory. Newly created state and
-  cache directories use mode 0700.
+For a configured endpoint, set `apiKey` in the same sandbox entry if the
+provider requires a key. The launcher passes it to Qwen as `--openai-api-key`.
+If `apiKey` is omitted or empty, it passes the literal `missing`, which
+skips the provider screen. Endpoints that require a valid key will reject
+that placeholder on the first request.
+
+Without a configured endpoint, sign in from inside the sandbox on the first
+run or use Qwen's `/auth` command. Qwen's sign-in state, sessions, and other
+writable data stay in that sandbox's home. A model endpoint needs a matching
+entry in `network` or permission through one of its address classes.
+[Qwen authentication documentation](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/)
 
 ### Persistent and temporary storage
 
@@ -120,14 +143,13 @@ host home path.
 - Selected repository → same absolute path: writable, with the original host
   working directory preserved.
 - Repository's root `.git` → same path: read-only overlay on the project mount.
-- `~/.cache/qwen-box/` → sandbox `HOME`: writable home shared across
-  launcher executions and repositories.
+- The selected sandbox’s configured home → sandbox `HOME`: writable state
+  and caches shared by runs of that sandbox.
 - `/usr` → the same path: read-only host programs and libraries.
 - `/etc/ssl/certs` and `/etc/ca-certificates` → the same paths, when present:
   read-only host CA trust material for TLS verification.
-- Other host `/etc` contents are not mounted: read-only access would still
-  expose unrelated configuration and potentially secrets. DNS, hosts, and
-  user/group files are generated for the sandbox instead.
+- The launcher generates DNS, hosts, and user/group files inside the temporary
+  rootfs.
 - `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount when present.
 - Launcher executable → `/opt/qwen-box`: read-only launcher and health-check.
 - Selected host npm cache entry → `/opt/qwen-code`: read-only package and dependencies.
@@ -138,55 +160,21 @@ host home path.
   cancellation after the container is removed. A crash or `SIGKILL` can
   leave the bundle behind.
 
-### Model configuration example
-
-Configure an Ollama model in the sandbox's `~/.qwen/settings.json`:
-
-```json
-{
-  "modelProviders": {
-    "openai": [{
-      "id": "your-model",
-      "baseUrl": "http://192.168.1.50:11434/v1",
-      "envKey": "OLLAMA_API_KEY"
-    }]
-  },
-  "env": {
-    "OLLAMA_API_KEY": "ollama"
-  },
-  "security": {
-    "auth": { "selectedType": "openai" }
-  },
-  "model": { "name": "your-model" }
-}
-```
-
-The `ollama` value is a placeholder for a server without authentication. For a
-provider requiring a real API key, Qwen can load it from the sandbox's
-`~/.qwen/.env` file using the variable named by `envKey`.
-See [Qwen Code authentication](https://github.com/QwenLM/qwen-code/blob/main/docs/users/configuration/auth.md)
-for provider and credential configuration.
-
-Host environment variables are cleared. As an optional alternative, the launcher
-forwards `OPENAI_BASE_URL`, `OPENAI_API_KEY`, and `OPENAI_MODEL` when already set,
-and uses the host `TERM`.
-
 ### Network access
 
-| Option | Sandbox network access |
+| `network` in settings.yaml | Sandbox network access |
 | --- | --- |
-| Omitted or `--net=` | A private network namespace with working localhost and no connection to the host network. |
-| `--net public` | Public destinations over IPv4 and IPv6. |
-| `--net private` | Destinations in the fixed local and special-use ranges over IPv4 and IPv6. |
-| `--net host:port` | Only the specified TCP and UDP endpoint. |
-| `--net public,host:port` or `--net private,host:port` | The selected address class plus the specified endpoint. |
-| `--net all` or `--net public,private` | Any outbound destination reachable through pasta. The sandbox still has its own network namespace, and its firewall still filters incoming and forwarded traffic. |
+| Omitted or `[]` | A private network namespace with working localhost and no connection to the host network. |
+| `[public]` | Public destinations over IPv4 and IPv6. |
+| `[private]` | Destinations in the fixed local and special-use ranges over IPv4 and IPv6. |
+| `["host:port"]` | Only the specified TCP and UDP endpoint. |
+| `[public, "host:port"]` or `[private, "host:port"]` | The selected address class plus the specified endpoint. |
+| `[all]` or `[public, private]` | Any outbound destination reachable through pasta. The sandbox still has its own network namespace, and its firewall still filters incoming and forwarded traffic. |
 
-Entries are comma-separated. Repeated `--net` flags accumulate, and `all`
-takes precedence. Use a numeric nonzero port and put IPv6 literals in
-brackets. For example, `qwen-box --net=ollama.lan:11434,[fd12::50]:8000`
-allows those two endpoints. Qwen settings and arguments after `--` cannot
-grant network access.
+List destinations as YAML strings. `all` includes both address classes.
+Use a numeric nonzero port and put IPv6 literals in brackets, as in
+`["ollama.lan:11434", "[fd12::50]:8000"]`. Qwen settings and arguments after
+`--` cannot grant network access.
 
 The host resolves listed names before launch, adds their addresses to the
 sandbox's `/etc/hosts`, and allows each address on the specified TCP and UDP
@@ -205,11 +193,12 @@ interface. Loopback connections stay within the sandbox.
 | File | Responsibility |
 | --- | --- |
 | `main.go` | CLI entry point, launcher flags, endpoint resolution, command validation, help, signals, and exit status |
-| `config.go` | Git repository discovery, state paths, environment |
+| `settings.go` | Named sandbox settings and persistent home paths |
+| `host/config.go` | Host home and Git repository discovery |
 | `tools/tools.go` | Host executable discovery |
 | `crun/crun.go` | OCI bundle, crun commands, and private runtime state |
 | `tools/pasta.go` | pasta configuration for the launcher-managed network namespace |
-| `tools/npm.go`, `tools/qwen_state.go` | npm installation and Qwen sandbox configuration |
+| `tools/npm.go`, `qwen_state.go` | npm installation, Qwen launch flags, and writable Qwen state |
 | `firewall/` | nftables destination policy and explicit TCP/UDP exceptions |
 | `sandbox.go` | Minimal rootfs and workload selection |
 | `sandbox/rootfs/` | Sandbox file generation from embedded templates in `sandbox/rootfs/data/` |
@@ -217,9 +206,9 @@ interface. Loopback connections stay within the sandbox.
 | `check.go` | Native Go sandbox health-check, including Qwen installation and execution |
 | `packaging/aur/` | AUR recipe, metadata, and publishing workflow |
 
-The launcher registers version, network, and help flags with `pflag`, selects
-the optional mode from launcher positional arguments, and passes only arguments
-after `--` to Qwen without inspecting them.
+The launcher registers its flags with `pflag` and uses the sole positional
+argument as the sandbox name. It forwards arguments after `--` to Qwen
+without inspecting them.
 The launcher is mounted read-only inside every sandbox for health checks.
 
 ## Isolation boundary
@@ -261,7 +250,7 @@ supervisor in a JSON request on FD 3. The supervisor starts in a child user
 namespace, parses the arguments, resolves endpoints, and prepares Qwen and the
 root filesystem while using the host network. Crun preserves FD 3 for the
 container's init request, so standard input and the terminal remain available
-to the workload. Both processes use the same `internal` entry point.
+to the workload. Both processes use the same `--internal` entry point.
 Files it creates are owned by the caller on the host. The supervisor holds an
 open descriptor for the sandbox network namespace and
 keeps the thread that created it alive until the supervisor exits so pasta can
@@ -302,9 +291,9 @@ PID file and reports the retained log path. The launcher removes its
 root filesystem and health-check files after both runners finish. Abrupt
 termination such as `SIGKILL` bypasses cleanup.
 
-The project, shared launcher cache, and shared launcher Qwen state are writable. The
-project's root `.git` directory or file, selected host Qwen configuration,
-`/usr`, and selected system configuration are read-only. Temporary mounts are ephemeral.
+The project and the selected sandbox’s persistent home are writable. The
+project’s root `.git` directory or file and `/usr` are read-only. Temporary
+mounts are ephemeral.
 Qwen can delete project files and transmit data to allowed internet destinations.
 Allowed internet services can relay traffic elsewhere. crun applies the
 distribution’s containers-common seccomp profile, filtered for the workload’s
@@ -353,7 +342,6 @@ The launcher runs pasta separately with these options. [pasta manual](https://ma
 | `LANG=C.UTF-8` | Gives programs a predictable UTF-8 locale. |
 | `TERM` | Preserves the caller’s terminal type and defaults to `xterm-256color` when unset. |
 | `TMPDIR=/tmp` | Directs workload temporary files to the container’s writable tmpfs. |
-| `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `OPENAI_MODEL` | Forward explicitly configured endpoint, credential, and model values when present in the caller’s environment. |
 
 ## Validation
 
@@ -365,7 +353,7 @@ go vet ./...
 Tests cover policy, project selection, environment filtering, Qwen configuration,
 sandbox files, and live crun tests for privilege dropping, mounts, terminal
 I/O, exit status, and cancellation. The
-`health-check` mode checks actual filesystem/network isolation, writable
+`--health-check` checks actual filesystem/network isolation, writable
 project/cache/Qwen state, and Node.js and selected Qwen version execution on a
 configured Linux host.
 

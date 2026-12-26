@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	internalCommand  = "internal"
+	internalFlag     = "--internal"
 	internalConfigFD = 3
 )
 
@@ -160,7 +160,7 @@ func openInternalRequest(request cmdInternal) (*os.File, error) {
 }
 
 func containerInitCommand() []string {
-	return []string{sandboxLauncherPath.String(), internalCommand}
+	return []string{sandboxLauncherPath.String(), internalFlag}
 }
 
 // readInternalRequest closes the inherited request before any workload starts.

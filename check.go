@@ -174,7 +174,7 @@ var publicProbeAddresses = []netip.AddrPort{
 	netip.MustParseAddrPort("[2606:4700:4700::1111]:443"),
 }
 
-// probeNetwork samples the egress expected for the selected --net permissions.
+// probeNetwork samples the egress expected for the sandbox's network permissions.
 func probeNetwork(ctx context.Context, request cmdHealthCheck) error {
 	if !request.AllowedPublic && !request.AllowedPrivate && len(request.Allowed) == 0 {
 		links, err := net.Interfaces()

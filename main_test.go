@@ -23,26 +23,30 @@ func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
 
 func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
 	for _, test := range []struct {
-		args      []string
-		mode      Mode
-		forwarded []string
+		args        []string
+		sandbox     sandboxName
+		help        bool
+		healthCheck bool
+		forwarded   []string
 	}{
-		{mode: ModeQwen},
-		{args: []string{"qwen"}, mode: ModeQwen},
-		{args: []string{"qwen", "--", "--model", "local"}, mode: ModeQwen, forwarded: []string{"--model", "local"}},
-		{args: []string{"--", "--model=local", "--new-qwen-option", "value", "--", "health-check"}, mode: ModeQwen, forwarded: []string{"--model=local", "--new-qwen-option", "value", "--", "health-check"}},
-		{args: []string{"--", "--prompt", "health-check"}, mode: ModeQwen, forwarded: []string{"--prompt", "health-check"}},
-		{args: []string{"qwen", "--", "--", "--help", "health-check"}, mode: ModeQwen, forwarded: []string{"--", "--help", "health-check"}},
-		{args: []string{"--", "--help"}, mode: ModeQwen, forwarded: []string{"--help"}},
-		{args: []string{"--", "-h"}, mode: ModeQwen, forwarded: []string{"-h"}},
-		{args: []string{"--", "health-check"}, mode: ModeQwen, forwarded: []string{"health-check"}},
-		{args: []string{"--help"}, mode: ModeHelp},
-		{args: []string{"-h"}, mode: ModeHelp},
-		{args: []string{"health-check"}, mode: ModeHealthCheck},
+		{args: []string{"work"}, sandbox: "work"},
+		{args: []string{"qwen"}, sandbox: "qwen"},
+		{args: []string{"help"}, sandbox: "help"},
+		{args: []string{"health-check"}, sandbox: "health-check"},
+		{args: []string{"internal"}, sandbox: "internal"},
+		{args: []string{"work", "--", "--model", "local"}, sandbox: "work", forwarded: []string{"--model", "local"}},
+		{args: []string{"work", "--", "--model=local", "--new-qwen-option", "value", "--", "health-check"}, sandbox: "work", forwarded: []string{"--model=local", "--new-qwen-option", "value", "--", "health-check"}},
+		{args: []string{"work", "--", "--", "--help", "--health-check", "--internal"}, sandbox: "work", forwarded: []string{"--", "--help", "--health-check", "--internal"}},
+		{args: []string{"work", "--", "-h"}, sandbox: "work", forwarded: []string{"-h"}},
+		{args: []string{"--help"}, help: true},
+		{args: []string{"-h"}, help: true},
+		{args: []string{"--health-check", "--help"}, help: true, healthCheck: true},
+		{args: []string{"--health-check", "work"}, sandbox: "work", healthCheck: true},
+		{args: []string{"health-check", "--health-check"}, sandbox: "health-check", healthCheck: true},
 	} {
 		original := slices.Clone(test.args)
 		got, err := parseArgs(test.args)
-		if err != nil || got.Mode != test.mode || !slices.Equal(got.Arguments, test.forwarded) {
+		if err != nil || got.Help != test.help || got.HealthCheck != test.healthCheck || got.Sandbox != test.sandbox || !slices.Equal(got.Arguments, test.forwarded) {
 			t.Errorf("parse %v: got %v, %v", test.args, got, err)
 		}
 		if !slices.Equal(original, test.args) {
@@ -51,8 +55,8 @@ func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
 	}
 }
 
-func TestRejectInvalidLauncherModes(t *testing.T) {
-	for _, args := range [][]string{{""}, {"shell"}, {"invalid"}, {"health-check", "extra"}, {internalCommand}} {
+func TestRejectInvalidLauncherArguments(t *testing.T) {
+	for _, args := range [][]string{nil, {""}, {"--health-check"}, {"work", "extra"}, {"health-check", "work", "extra"}, {"../work"}, {"a/b"}, {internalFlag}, {"qwen", "help"}} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("accepted %v", args)
 		}
@@ -60,8 +64,8 @@ func TestRejectInvalidLauncherModes(t *testing.T) {
 }
 
 func TestLauncherRejectsEndpointFlags(t *testing.T) {
-	for _, mode := range [][]string{{}, {"qwen"}, {"health-check"}} {
-		for _, flag := range []string{"--model=local", "-mlocal", "--auth-type=openai", "--openai-base-url=http://192.168.1.50:11434/v1"} {
+	for _, mode := range [][]string{{"work"}, {"--health-check", "work"}} {
+		for _, flag := range []string{"--net=public", "--model=local", "-mlocal", "--auth-type=openai", "--openai-base-url=http://192.168.1.50:11434/v1"} {
 			arguments := append(slices.Clone(mode), flag)
 			if _, err := parseArgs(arguments); err == nil {
 				t.Errorf("accepted removed endpoint flag: %v", arguments)
@@ -69,14 +73,14 @@ func TestLauncherRejectsEndpointFlags(t *testing.T) {
 		}
 	}
 	forwarded := []string{"--model=other", "--auth-type=anthropic", "--openai-base-url=other", "--qwen-version=other"}
-	got, err := parseArgs(append([]string{"--"}, forwarded...))
+	got, err := parseArgs(append([]string{"work", "--"}, forwarded...))
 	if err != nil || !slices.Equal(got.Arguments, forwarded) || got.Version != "latest" {
 		t.Fatalf("Qwen arguments affected launcher options: %+v, %v", got, err)
 	}
 	for _, arguments := range [][]string{
 		{"--model"}, {"--auth-type"}, {"--openai-base-url"},
 		{"--unknown-qwen-flag=value"}, {"--prompt", "hello"},
-		{"qwen", "prompt"}, {"health-check", "--", "--model=other"},
+		{"work", "prompt"}, {"--health-check", "work", "--", "--model=other"},
 	} {
 		if _, err := parseArgs(arguments); err == nil {
 			t.Errorf("accepted invalid launcher arguments %v", arguments)
@@ -84,63 +88,24 @@ func TestLauncherRejectsEndpointFlags(t *testing.T) {
 	}
 }
 
-func TestNetFlag(t *testing.T) {
-	for _, test := range []struct {
-		args []string
-		want string
-	}{
-		{nil, ""},
-		{[]string{"--net="}, ""},
-		{[]string{"--", "--net=public"}, ""},
-		{[]string{"--net=public"}, "public"},
-		{[]string{"--net=private"}, "private"},
-		{[]string{"--net=private,model.test:8000"}, "private,model.test:8000"},
-		{[]string{"--net=public,private,model.test:8000"}, "all"},
-		{[]string{"--net=private", "--net=public"}, "all"},
-		{[]string{"qwen", "--net", "[FD12::50]:8000,192.168.1.50:11434"}, "192.168.1.50:11434,[fd12::50]:8000"},
-		{[]string{"--net=Model.TEST:8000,192.168.1.50:11434"}, "192.168.1.50:11434,model.test:8000"},
-		{[]string{"--net=public,192.168.1.50:11434", "health-check", "--net=[::ffff:192.168.1.50]:11434,model.test:8000"}, "public,192.168.1.50:11434,model.test:8000"},
-		{[]string{"--net=192.168.1.50:11434", "--net="}, "192.168.1.50:11434"},
-		{[]string{"--net=all", "--net=public,model.test:8000"}, "all"},
-		{[]string{"--net=public,model.test:8000", "--net=all"}, "all"},
-	} {
-		got, err := parseArgs(test.args)
-		if err != nil || got.Net.String() != test.want {
-			t.Errorf("parseArgs(%v) gives network %q, %v, want %q", test.args, got.Net.String(), err, test.want)
-		}
-	}
-	for _, value := range []string{
-		"none", "PUBLIC", "all:80", "PUBLIC:80", "private:80", "192.168.1.50", "192.168.1.0/24",
-		"http://192.168.1.50:8000", "192.168.1.50:0", "192.168.1.50:65536",
-		"[fe80::1%eth0]:8000", "public,", ",", " ", ":8000", "model.test:http",
-	} {
-		if _, err := parseArgs([]string{"--net", value}); err == nil {
-			t.Errorf("accepted invalid --net value %q", value)
-		}
-	}
-	if _, err := parseArgs([]string{"--net"}); err == nil {
-		t.Fatal("accepted --net without a value")
-	}
-}
-
 func TestLauncherHelp(t *testing.T) {
 	var output bytes.Buffer
-	args, err := parseArgs([]string{"help"})
-	if err != nil || args.Mode != ModeHelp {
+	args, err := parseArgs([]string{"--help"})
+	if err != nil || !args.Help {
 		t.Fatalf("help dispatch: %+v, %v", args, err)
 	}
-	if err := printHelp(&output, args.Arguments); err != nil {
+	if err := printHelp(&output, args.HealthCheck); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(output.String(), internalCommand) {
+	if strings.Contains(output.String(), internalFlag) {
 		t.Fatal("private protocol flags exposed in help")
 	}
-	for _, name := range []string{"qwen", "health-check", "help", "--qwen-version", "--net"} {
+	for _, name := range []string{"qwen-box", "--health-check", "--help", "--qwen-version", "settings.yaml"} {
 		if !strings.Contains(output.String(), name) {
 			t.Errorf("help is missing %s", name)
 		}
 	}
-	for _, removed := range []string{"--model", "--auth-type", "--openai-base-url"} {
+	for _, removed := range []string{"--model", "--auth-type", "--openai-base-url", "--net"} {
 		if strings.Contains(output.String(), removed) {
 			t.Errorf("help advertises removed launcher flag %s", removed)
 		}
@@ -150,7 +115,7 @@ func TestLauncherHelp(t *testing.T) {
 			t.Errorf("misleading launcher help: %s", output.String())
 		}
 	}
-	for _, instruction := range []string{"qwen-box help", "forwarded to Qwen Code unchanged", "help [command]"} {
+	for _, instruction := range []string{"qwen-box [options] SANDBOX", "forwarded to Qwen Code unchanged"} {
 		if !strings.Contains(output.String(), instruction) {
 			t.Errorf("help is missing %q: %s", instruction, output.String())
 		}
@@ -159,22 +124,22 @@ func TestLauncherHelp(t *testing.T) {
 
 func TestQwenVersionSelection(t *testing.T) {
 	for _, test := range []struct {
-		arguments []string
-		version   tools.NPMVersion
-		mode      Mode
-		forwarded []string
+		arguments   []string
+		version     tools.NPMVersion
+		healthCheck bool
+		forwarded   []string
 	}{
-		{version: "latest", mode: ModeQwen},
-		{arguments: []string{"--qwen-version", "0.26.1"}, version: "0.26.1", mode: ModeQwen},
-		{arguments: []string{"--qwen-version=nightly", "--", "--model", "local"}, version: "nightly", mode: ModeQwen, forwarded: []string{"--model", "local"}},
-		{arguments: []string{"--qwen-version", "0.26.1", "qwen", "--", "--prompt", "--qwen-version=other"}, version: "0.26.1", mode: ModeQwen, forwarded: []string{"--prompt", "--qwen-version=other"}},
-		{arguments: []string{"--qwen-version", "0.26.1", "health-check"}, version: "0.26.1", mode: ModeHealthCheck},
+		{arguments: []string{"work"}, version: "latest"},
+		{arguments: []string{"--qwen-version", "0.26.1", "work"}, version: "0.26.1"},
+		{arguments: []string{"--qwen-version=nightly", "work", "--", "--model", "local"}, version: "nightly", forwarded: []string{"--model", "local"}},
+		{arguments: []string{"--qwen-version", "0.26.1", "work", "--", "--prompt", "--qwen-version=other"}, version: "0.26.1", forwarded: []string{"--prompt", "--qwen-version=other"}},
+		{arguments: []string{"--qwen-version", "0.26.1", "--health-check", "work"}, version: "0.26.1", healthCheck: true},
 	} {
 		args, err := parseArgs(test.arguments)
 		if err != nil {
 			t.Fatalf("arguments %v: %v", test.arguments, err)
 		}
-		if args.Version != test.version || args.Mode != test.mode || !slices.Equal(args.Arguments, test.forwarded) {
+		if args.Version != test.version || args.HealthCheck != test.healthCheck || !slices.Equal(args.Arguments, test.forwarded) {
 			t.Errorf("arguments %v: got %+v", test.arguments, args)
 		}
 	}
@@ -238,7 +203,7 @@ func TestSandboxSupervisorParsesArguments(t *testing.T) {
 		want string
 		fail bool
 	}{
-		{args: []string{"help", "health-check"}, want: "Usage: qwen-box [options] health-check"},
+		{args: []string{"--health-check", "--help"}, want: "Usage: qwen-box [options] --health-check SANDBOX"},
 		{args: []string{"--unknown-launcher-option"}, want: "unknown flag: --unknown-launcher-option", fail: true},
 	} {
 		cmd, input, err := sandboxSupervisor(t.Context(), test.args)

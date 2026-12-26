@@ -41,7 +41,7 @@ func TestWorkspaceMountsRejectsHomeSymlinkIntoProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := workspaceMounts(config, nil); err == nil || !strings.Contains(err.Error(), "overlaps the project") {
+	if _, err := workspaceMounts(config, cache.Join("qwen-box"), nil); err == nil || !strings.Contains(err.Error(), "overlaps the project") {
 		t.Fatalf("workspaceMounts() = %v, want sandbox home overlap", err)
 	}
 }

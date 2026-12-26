@@ -29,7 +29,7 @@ import (
 func TestMain(m *testing.M) {
 	// The launcher re-executes the test binary for sandbox supervision and container init.
 	// Use the production entry point before Go's test flag parser runs.
-	if len(os.Args) > 1 && os.Args[1] == internalCommand {
+	if len(os.Args) > 1 && os.Args[1] == internalFlag {
 		main()
 		return
 	}
@@ -103,11 +103,8 @@ func TestCrunIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			invocation, err := parseArgs([]string{"--net=" + modelAddress.String(), "health-check"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			allowed, hosts, err := invocation.Net.Resolve(t.Context())
+			endpoint := tcp.HostPort{Hostname: tcp.Host(bind.String()), Port: modelAddress.Port()}
+			allowed, hosts, err := resolveEndpoints(t.Context(), []tcp.HostPort{endpoint})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -129,7 +126,11 @@ func TestCrunIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer input.Close()
-			mounts, err := workspaceMounts(hostConfig, map[utils.AbsPath]crun.Mount{
+			sandboxHome, err := (sandboxSettings{}).homePath(hostConfig.Home(), "integration")
+			if err != nil {
+				t.Fatal(err)
+			}
+			mounts, err := workspaceMounts(hostConfig, sandboxHome, map[utils.AbsPath]crun.Mount{
 				qwenInstallPath:     {Host: utils.Some(installation)},
 				sandboxLauncherPath: initMount,
 			})
@@ -178,19 +179,19 @@ func TestCrunIntegration(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			sandboxHome := mounts[config.Home].Host.OrPanic("missing sandbox home host path")
+			sandboxHome = mounts[config.Home].Host.OrPanic("missing sandbox home host path")
 			for _, name := range []string{"settings.json", ".env"} {
-				if data, err := os.ReadFile(sandboxHome.Join(".qwen").Join(name).String()); err != nil || string(data) != "sandbox data" {
+				if data, err := sandboxHome.Join(".qwen").Join(name).ReadFile(); err != nil || string(data) != "sandbox data" {
 					t.Fatalf("Qwen configuration %s did not persist: %q, %v", name, data, err)
 				}
-				if data, err := os.ReadFile(home.Join(".qwen").Join(name).String()); err != nil || string(data) != "host data" {
+				if data, err := home.Join(".qwen").Join(name).ReadFile(); err != nil || string(data) != "host data" {
 					t.Fatalf("host Qwen configuration %s changed: %q, %v", name, data, err)
 				}
 			}
 			if _, err := os.Stat(sandboxHome.Join(".qwen/tmp/session-probe").String()); err != nil {
 				t.Fatalf("private session data did not persist: %v", err)
 			}
-			if data, err := os.ReadFile(sandboxHome.Join("shared-home-probe").String()); err != nil || string(data) != "cached" {
+			if data, err := sandboxHome.Join("shared-home-probe").ReadFile(); err != nil || string(data) != "cached" {
 				t.Fatalf("home writes did not persist: %q, %v", data, err)
 			}
 		})
@@ -261,7 +262,7 @@ func TestCrunProbe(t *testing.T) {
 		t.Fatal("host /usr is writable")
 	}
 	installationProbe := qwenInstallPath.Join("installation-probe")
-	if data, err := os.ReadFile(installationProbe.String()); err != nil || string(data) != "installation" {
+	if data, err := installationProbe.ReadFile(); err != nil || string(data) != "installation" {
 		t.Fatalf("Qwen installation is missing: %q, %v", data, err)
 	}
 	if err := os.WriteFile(installationProbe.String(), []byte("changed"), 0o600); !errors.Is(err, unix.EROFS) {

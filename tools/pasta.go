@@ -92,7 +92,7 @@ func (p *Pasta) Run(ctx context.Context) (err error) {
 		startup, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
 		for {
-			if data, err := os.ReadFile(pidFile.String()); err == nil && len(data) > 0 {
+			if data, err := pidFile.ReadFile(); err == nil && len(data) > 0 {
 				break
 			}
 			if err := utils.Sleep(startup, 20*time.Millisecond); err != nil {

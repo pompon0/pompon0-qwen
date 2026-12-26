@@ -1,8 +1,6 @@
 package utils
 
-import (
-	"encoding/json"
-)
+import "encoding/json"
 
 // Option type inspired https://pkg.go.dev/github.com/samber/mo.
 type Option[T any] struct {
@@ -38,6 +36,11 @@ func (o Option[T]) Get() (T, bool) {
 // IsPresent checks if the Option contains a value.
 func (o Option[T]) IsPresent() bool {
 	return o.isPresent
+}
+
+// IsZero reports whether the option is absent for encoding with omitzero.
+func (o Option[T]) IsZero() bool {
+	return !o.isPresent
 }
 
 // Or returns the value if present, otherwise returns the default value.
@@ -77,7 +80,7 @@ func (o Option[T]) MarshalJSON() ([]byte, error) {
 // UnmarshalJSON implements the json.Unmarshaler interface.
 func (o *Option[T]) UnmarshalJSON(data []byte) error {
 	if string(data) == "null" {
-		o.isPresent = false
+		*o = None[T]()
 		return nil
 	}
 	if err := json.Unmarshal(data, &o.value); err != nil {

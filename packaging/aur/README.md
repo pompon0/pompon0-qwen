@@ -12,16 +12,16 @@ dist-tag selected by `--qwen-version` (default `latest`). The launcher uses the
 host npm configuration and disables lifecycle scripts during setup. It mounts
 the selected Qwen installation read-only while npm inside the sandbox uses its
 own persistent cache.
-The host's `~/.cache/qwen-box` backs the entire writable sandbox home. No existing
+By default each named sandbox uses `~/.cache/qwen-box/<sandbox name>` as its writable home. No existing
 Qwen installation or nvm runtime is required. The package does not run npm, initialize Git
 repositories, or change user configuration during pacman installation.
 
 Runtime mounting structure:
 
-- Host `~/.cache/qwen-box/` → sandbox `HOME`: writable home shared across
-  launcher runs and repositories.
-- Qwen settings and OAuth logins are stored in the writable sandbox home and
-  persist across launcher runs.
+- Configured sandbox home → sandbox `HOME`: writable state and caches shared
+  across runs of that sandbox.
+- The launcher passes model and endpoint flags to Qwen on each run. Sign-in
+  state persists in the sandbox home.
 - Selected repository → the same absolute path: writable, except its root
   `.git` is mounted read-only.
 - Host `/usr` → sandbox `/usr`: read-only programs and libraries.
@@ -39,9 +39,9 @@ See the main README for the complete mount layout and cleanup behavior.
 The launcher runs crun directly with cgroups disabled. The crun and pasta
 runners use separate private directories for their runtime files.
 
-The sandbox starts with its own localhost and no connection to the host
-network. Use `--net public` or `--net private` to allow one address class,
-`--net all` to allow both, or `--net host:port` to allow a TCP/UDP endpoint.
+Configure named sandboxes in `~/.config/qwen-box/settings.yaml`. The
+`network` list accepts `public`, `private`, `all`, and TCP/UDP `host:port`
+entries. An empty list leaves the sandbox with only its own localhost.
 Connected runs install the firewall and start pasta before crun. The launcher
 resolves endpoint names on the host and writes them to the sandbox's
 `/etc/hosts`. Qwen configuration and forwarded arguments cannot grant access.

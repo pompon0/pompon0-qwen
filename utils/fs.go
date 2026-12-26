@@ -91,6 +91,11 @@ func (p AbsPath) Lstat() (os.FileInfo, error) {
 	return os.Lstat(string(p))
 }
 
+// ReadFile reads the entire file at p.
+func (p AbsPath) ReadFile() ([]byte, error) {
+	return os.ReadFile(string(p))
+}
+
 // OpenRoot opens the directory as a filesystem root. The caller must close it.
 func (p AbsPath) OpenRoot() (*os.Root, error) {
 	return os.OpenRoot(string(p))

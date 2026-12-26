@@ -320,7 +320,7 @@ func (config *CrunConfig) spec(root utils.AbsPath, terminal bool) (specs.Spec, e
 	}
 	// Translate the distribution's containers-common profile to OCI seccomp
 	// rules for this architecture and the workload's empty capability set.
-	profile, err := os.ReadFile(SeccompProfile.String())
+	profile, err := SeccompProfile.ReadFile()
 	if err != nil {
 		return specs.Spec{}, fmt.Errorf("ReadFile(seccomp profile): %w", err)
 	}
