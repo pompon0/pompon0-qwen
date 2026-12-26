@@ -22,9 +22,9 @@ func containerInitMount() (crun.Mount, error) {
 	if err != nil {
 		return crun.Mount{}, fmt.Errorf("Executable(): %w", err)
 	}
-	launcher, err := utils.NewAbsPath(executable)
+	launcher, err := utils.ResolveAbsPath(executable)
 	if err != nil {
-		return crun.Mount{}, fmt.Errorf("NewAbsPath(launcher): %w", err)
+		return crun.Mount{}, fmt.Errorf("ResolveAbsPath(launcher): %w", err)
 	}
 	return crun.Mount{Host: utils.Some(launcher)}, nil
 }

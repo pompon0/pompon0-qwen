@@ -67,6 +67,8 @@ func TestTestReservePort(t *testing.T) {
 }
 
 func TestHostPortValidation(t *testing.T) {
+	label := strings.Repeat("h", 63)
+	maxHostname := strings.Join([]string{label, label, label, label[:61]}, ".")
 	for _, tc := range []struct {
 		name  string
 		addr  HostPort
@@ -75,9 +77,14 @@ func TestHostPortValidation(t *testing.T) {
 		{"hostname", HostPort{Hostname: "example.com", Port: 26656}, true},
 		{"ipv6", HostPort{Hostname: "::1", Port: 1}, true},
 		{"ipv6 zone", HostPort{Hostname: "fe80::1%eth0", Port: 1}, false},
-		{"maximum values", HostPort{Hostname: Host(strings.Repeat("h", MaxHostnameLen)), Port: math.MaxUint16}, true},
+		{"maximum values", HostPort{Hostname: Host(maxHostname), Port: math.MaxUint16}, true},
 		{"empty hostname", HostPort{Port: 26656}, false},
-		{"long hostname", HostPort{Hostname: Host(strings.Repeat("h", MaxHostnameLen+1)), Port: 26656}, false},
+		{"comma in hostname", HostPort{Hostname: "public,example.com", Port: 26656}, false},
+		{"empty DNS label", HostPort{Hostname: "a..example.com", Port: 26656}, false},
+		{"leading hyphen", HostPort{Hostname: "-a.example.com", Port: 26656}, false},
+		{"hyphen within a label", HostPort{Hostname: "a-b.example.com", Port: 26656}, true},
+		{"long DNS label", HostPort{Hostname: Host(label + "h.example.com"), Port: 26656}, false},
+		{"long hostname", HostPort{Hostname: Host(maxHostname + "h"), Port: 26656}, false},
 		{"hostname byte limit", HostPort{Hostname: Host(strings.Repeat("é", MaxHostnameLen/2+1)), Port: 26656}, false},
 		{"zero port", HostPort{Hostname: "example.com"}, false},
 	} {

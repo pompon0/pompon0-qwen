@@ -19,6 +19,7 @@ import (
 	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/host"
 	"github.com/pompon0/pompon0-qwen/sandbox"
+	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
@@ -126,7 +127,7 @@ func TestCrunIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer input.Close()
-			sandboxHome, err := (sandboxSettings{}).homePath(hostConfig.Home(), "integration")
+			sandboxHome, err := utils.ResolveAbsPath(settings.DefaultHome("integration"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -268,7 +269,7 @@ func TestCrunProbe(t *testing.T) {
 	if err := os.WriteFile(installationProbe.String(), []byte("changed"), 0o600); !errors.Is(err, unix.EROFS) {
 		t.Fatalf("Qwen installation must be read-only: %v", err)
 	}
-	project, err := utils.NewAbsPath(os.Getenv("POMPON_TEST_PROJECT"))
+	project, err := utils.ResolveAbsPath(os.Getenv("POMPON_TEST_PROJECT"))
 	if err != nil {
 		t.Fatal(err)
 	}

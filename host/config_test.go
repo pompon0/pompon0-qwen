@@ -11,7 +11,7 @@ import (
 
 func testTempDir(t *testing.T) utils.AbsPath {
 	t.Helper()
-	path, err := utils.NewAbsPath(t.TempDir())
+	path, err := utils.ResolveAbsPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +134,7 @@ func TestDiscoverConfigResolvesPaths(t *testing.T) {
 	}
 	executables := config.Tools()
 	for _, path := range []utils.AbsPath{executables.Crun, executables.Pasta, executables.Node, executables.NPM} {
-		if resolved, err := utils.NewAbsPath(path.String()); err != nil || resolved != path {
+		if resolved, err := utils.ResolveAbsPath(path.String()); err != nil || resolved != path {
 			t.Errorf("executable path %q resolves to %q, err=%v", path, resolved, err)
 		}
 	}

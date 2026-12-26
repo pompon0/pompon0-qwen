@@ -73,9 +73,9 @@ func (config *CrunConfig) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(crun bundle): %w", err)
 	}
-	directory, err := utils.NewAbsPath(path)
+	directory, err := utils.ResolveAbsPath(path)
 	if err != nil {
-		return errors.Join(fmt.Errorf("NewAbsPath(crun bundle): %w", err), os.RemoveAll(path))
+		return errors.Join(fmt.Errorf("ResolveAbsPath(crun bundle): %w", err), os.RemoveAll(path))
 	}
 	stateDir := directory.Join("state")
 	cleanupContainer := false

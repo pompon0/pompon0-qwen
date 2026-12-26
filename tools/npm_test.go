@@ -9,7 +9,7 @@ import (
 
 func testTempDir(t *testing.T) utils.AbsPath {
 	t.Helper()
-	path, err := utils.NewAbsPath(t.TempDir())
+	path, err := utils.ResolveAbsPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

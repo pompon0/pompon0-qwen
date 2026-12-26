@@ -39,7 +39,8 @@ See the main README for the complete mount layout and cleanup behavior.
 The launcher runs crun directly with cgroups disabled. The crun and pasta
 runners use separate private directories for their runtime files.
 
-Configure named sandboxes in `~/.config/qwen-box/settings.yaml`. The
+Configure named sandboxes in `~/.config/qwen-box/settings.yaml`. Each entry
+requires an OpenAI-compatible endpoint. The
 `network` list accepts `public`, `private`, `all`, and TCP/UDP `host:port`
 entries. An empty list leaves the sandbox with only its own localhost.
 Connected runs install the firewall and start pasta before crun. The launcher

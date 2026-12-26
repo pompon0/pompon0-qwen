@@ -32,10 +32,12 @@ func TestNetHostnameResolution(t *testing.T) {
 	}
 
 	duplicate := netip.AddrPortFrom(addresses[0], 8000)
+	// Use the IPv4-mapped representation when the duplicate is IPv4.
+	literal := netip.AddrFrom16(duplicate.Addr().As16())
 	resolved, hosts, err := resolveEndpoints(ctx, []tcp.HostPort{
 		{Hostname: "localhost", Port: 8000},
 		{Hostname: "localhost", Port: 9000},
-		{Hostname: tcp.Host(duplicate.Addr().String()), Port: duplicate.Port()},
+		{Hostname: tcp.Host(literal.String()), Port: duplicate.Port()},
 	})
 	if err != nil {
 		t.Fatal(err)

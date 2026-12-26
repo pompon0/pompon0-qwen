@@ -61,9 +61,9 @@ func (t Tools) npmCache(ctx context.Context, directory utils.AbsPath) (utils.Abs
 	if err != nil {
 		return "", fmt.Errorf("npm config get(cache): %w", err)
 	}
-	cache, err := utils.NewAbsPath(strings.TrimSpace(string(output)))
+	cache, err := utils.ResolveAbsPath(strings.TrimSuffix(string(output), "\n"))
 	if err != nil {
-		return "", fmt.Errorf("NewAbsPath(npm cache): %w", err)
+		return "", fmt.Errorf("ResolveAbsPath(npm cache): %w", err)
 	}
 	return cache, nil
 }
@@ -86,9 +86,9 @@ func (t Tools) InstallNPMPackage(ctx context.Context, pkg NPMPackage) (installat
 			err = errors.Join(err, fmt.Errorf("RemoveAll(npm working directory): %w", cleanupErr))
 		}
 	}()
-	directory, err := utils.NewAbsPath(path)
+	directory, err := utils.ResolveAbsPath(path)
 	if err != nil {
-		return NPMInstallation{}, fmt.Errorf("NewAbsPath(npm working directory): %w", err)
+		return NPMInstallation{}, fmt.Errorf("ResolveAbsPath(npm working directory): %w", err)
 	}
 	if !npmReleasePattern.MatchString(release) {
 		release, err = t.resolveNPMRelease(ctx, pkg, directory)
@@ -135,16 +135,16 @@ func npmInstallationFromEntryPoint(cache utils.AbsPath, entryPoint, bin string) 
 	}
 
 	// npm may report the entry point through a symlink to the configured cache.
-	entryCache, err := utils.NewAbsPath(filepath.Dir(npx))
+	entryCache, err := utils.ResolveAbsPath(filepath.Dir(npx))
 	if err != nil {
-		return NPMInstallation{}, fmt.Errorf("NewAbsPath(npm entry point cache): %w", err)
+		return NPMInstallation{}, fmt.Errorf("ResolveAbsPath(npm entry point cache): %w", err)
 	}
 	if entryCache != cache {
 		return NPMInstallation{}, fmt.Errorf("npm entry point %s is outside cache %s", entryPoint, cache)
 	}
-	installation, err := utils.NewAbsPath(installationPath)
+	installation, err := utils.ResolveAbsPath(installationPath)
 	if err != nil {
-		return NPMInstallation{}, fmt.Errorf("NewAbsPath(npm installation): %w", err)
+		return NPMInstallation{}, fmt.Errorf("ResolveAbsPath(npm installation): %w", err)
 	}
 	if installation != cache.Join("_npx").Join(filepath.Base(installationPath)) {
 		return NPMInstallation{}, fmt.Errorf("npm exec installation %s must not be a symlink", installationPath)

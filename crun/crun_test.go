@@ -8,7 +8,7 @@ import (
 )
 
 func TestCreateRootFSRejectsConflictingEntryTypes(t *testing.T) {
-	bundle, err := utils.NewAbsPath(t.TempDir())
+	bundle, err := utils.ResolveAbsPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

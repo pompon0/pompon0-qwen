@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 )
@@ -24,7 +25,7 @@ func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
 func TestLauncherParsingPreservesForwardedArguments(t *testing.T) {
 	for _, test := range []struct {
 		args        []string
-		sandbox     sandboxName
+		sandbox     settings.Name
 		help        bool
 		healthCheck bool
 		forwarded   []string

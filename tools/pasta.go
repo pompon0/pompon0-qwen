@@ -53,9 +53,9 @@ func (p *Pasta) Run(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(pasta runtime): %w", err)
 	}
-	directory, err := utils.NewAbsPath(path)
+	directory, err := utils.ResolveAbsPath(path)
 	if err != nil {
-		return errors.Join(fmt.Errorf("NewAbsPath(pasta runtime): %w", err), os.RemoveAll(path))
+		return errors.Join(fmt.Errorf("ResolveAbsPath(pasta runtime): %w", err), os.RemoveAll(path))
 	}
 	pidFile := directory.Join("pasta.pid")
 	logPath := directory.Join("pasta.log")

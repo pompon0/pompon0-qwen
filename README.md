@@ -16,8 +16,8 @@ The package builds from source with Go 1.27.3 or later and installs the launcher
 at `/usr/bin/qwen-box`. Pacman manages its sandbox dependencies, including
 Node.js 22 or later and npm. The launcher prepares Qwen Code with npm before
 starting the sandbox. Run as your ordinary user on a Linux kernel with user
-namespaces, nftables, and recursive read-only bind mounts. The launcher maps the
-caller’s UID and GID to 0 in the setup user namespace because crun’s management
+namespaces, nftables, `openat2`, and recursive read-only bind mounts. The launcher
+maps the caller’s UID and GID to 0 in the setup user namespace because crun’s management
 path requires namespace root. `CrunConfig.Run` reports an error for any other effective
 UID. The OCI bundle maps those IDs back to the caller’s original UID and GID in
 the workload namespace, preserving host workspace ownership. Each map uses a
@@ -69,19 +69,22 @@ Define your sandboxes in `~/.config/qwen-box/settings.yaml`:
 
 ```yaml
 sandboxes:
-  work:
+  - name: work
     network: [public]
-  local:
+    endpoint: https://gateway.example/v1
+  - name: local
     network: ["ollama.lan:11434"]
     endpoint: http://ollama.lan:11434/v1
     model: qwen3:8b
-  offline: {}
+  - name: offline
+    endpoint: https://gateway.example/v1
 ```
 
 Each sandbox has a writable home on the host at
 `~/.cache/qwen-box/<sandbox name>` by default. To use a different backing
-directory, set `home` in that sandbox's entry to an absolute path or a path
-starting with `~/`. Runs of the same sandbox keep its state and caches.
+directory, set `home` in that sandbox's entry. Relative paths start at the
+launcher's working directory, and `~/` starts at the host home. Symlinks are
+resolved when settings load. Runs of the same sandbox keep its state and caches.
 Quote sandbox names and string values that look like YAML booleans or numbers,
 such as `"on"` or `"001"`.
 
@@ -117,11 +120,10 @@ and forwards its arguments.
 
 ### Qwen configuration and sign-in
 
-Each sandbox can select a `model` and an OpenAI-compatible `endpoint`.
-When setting an endpoint, give its API base URL (usually ending
-in `/v1`) and the model ID it serves. The launcher passes them to Qwen as
-`--openai-base-url` and `--model`, with `--auth-type openai` for a configured
-endpoint. Relaunch the sandbox to apply changes to the YAML file.
+Each sandbox requires an OpenAI-compatible `endpoint`. Give its API base URL
+(usually ending in `/v1`) and optionally a `model` ID. The launcher passes
+`--auth-type openai` and `--openai-base-url` to Qwen, plus `--model` when
+configured. Relaunch the sandbox to apply changes to the YAML file.
 
 For a configured endpoint, set `apiKey` in the same sandbox entry if the
 provider requires a key. The launcher passes it to Qwen as `--openai-api-key`.
@@ -129,9 +131,8 @@ If `apiKey` is omitted or empty, it passes the literal `missing`, which
 skips the provider screen. Endpoints that require a valid key will reject
 that placeholder on the first request.
 
-Without a configured endpoint, sign in from inside the sandbox on the first
-run or use Qwen's `/auth` command. Qwen's sign-in state, sessions, and other
-writable data stay in that sandbox's home. A model endpoint needs a matching
+Qwen's sign-in state, sessions, and other writable data stay in that sandbox's
+home. A model endpoint needs a matching
 entry in `network` or permission through one of its address classes.
 [Qwen authentication documentation](https://qwenlm.github.io/qwen-code-docs/en/users/configuration/auth/)
 

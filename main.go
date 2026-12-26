@@ -19,6 +19,7 @@ import (
 	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/host"
 	"github.com/pompon0/pompon0-qwen/sandbox"
+	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
@@ -125,20 +126,28 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if err != nil {
 		return err
 	}
-	settings, err := loadSandboxSettings(hostConfig.Home(), args.Sandbox)
+	settingsPath, err := utils.ResolveAbsPath(settings.DefaultPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("ResolveAbsPath(%s): %w", settings.DefaultPath, err)
 	}
-	sandboxHome, err := settings.homePath(hostConfig.Home(), args.Sandbox)
+	data, err := settingsPath.ReadFile()
 	if err != nil {
-		return err
+		return fmt.Errorf("ReadFile(%s): %w", settingsPath, err)
 	}
-	network := settings.Network
-	qwenFlags, err := settings.qwenFlags()
+	configured, err := settings.Parse(data)
+	if err != nil {
+		return fmt.Errorf("Parse(%s): %w", settingsPath, err)
+	}
+	selected, ok := (*configured)[args.Sandbox]
+	if !ok {
+		return fmt.Errorf("sandbox %q is not configured in %s", args.Sandbox, settingsPath)
+	}
+	network := selected.Network
+	flags, err := qwenFlags(selected)
 	if err != nil {
 		return fmt.Errorf("sandbox %q: %w", args.Sandbox, err)
 	}
-	allowed, hosts, err := resolveEndpoints(ctx, network.endpoints)
+	allowed, hosts, err := resolveEndpoints(ctx, network.Endpoints)
 	if err != nil {
 		return err
 	}
@@ -155,8 +164,8 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		return err
 	}
 	policy := firewall.Firewall{
-		AllowedPublic:  network.public,
-		AllowedPrivate: network.private,
+		AllowedPublic:  network.AllowedPublic,
+		AllowedPrivate: network.AllowedPrivate,
 		Allowed:        allowed,
 	}
 	var networkFirewall utils.Option[firewall.Firewall]
@@ -170,9 +179,9 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 			return fmt.Errorf("MkdirTemp(health check): %w", err)
 		}
 		defer os.RemoveAll(directory)
-		runDir, err := utils.NewAbsPath(directory)
+		runDir, err := utils.ResolveAbsPath(directory)
 		if err != nil {
-			return fmt.Errorf("NewAbsPath(health check directory): %w", err)
+			return fmt.Errorf("ResolveAbsPath(health check directory): %w", err)
 		}
 		canary, err := writeHostCanary(runDir)
 		if err != nil {
@@ -187,7 +196,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		})
 	} else {
 		entryPoint := qwenInstallPath.Join(installation.EntryPoint)
-		cmd := append([]string{hostConfig.Tools().Node.String(), entryPoint.String()}, qwenFlags...)
+		cmd := append([]string{hostConfig.Tools().Node.String(), entryPoint.String()}, flags...)
 		cmd = append(cmd, args.Arguments...)
 		request.Workload = utils.Some(mapSlice(cmd, func(arg string) commandArg { return commandArg(arg) }))
 	}
@@ -196,7 +205,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		return err
 	}
 	defer input.Close()
-	mounts, err := workspaceMounts(hostConfig, sandboxHome, map[utils.AbsPath]crun.Mount{
+	mounts, err := workspaceMounts(hostConfig, selected.Home, map[utils.AbsPath]crun.Mount{
 		qwenInstallPath:     {Host: utils.Some(installation.Directory)},
 		sandboxLauncherPath: initMount,
 	})
@@ -241,8 +250,12 @@ func resolveEndpoints(ctx context.Context, endpoints []tcp.HostPort) ([]netip.Ad
 			return nil, nil, fmt.Errorf("endpoint %s resolved to no addresses", hp)
 		}
 		whitelist = append(whitelist, addrPorts...)
+		hostname := hp.Hostname
+		if address, err := netip.ParseAddr(hostname.String()); err == nil {
+			hostname = tcp.Host(address.Unmap().String())
+		}
 		for _, addrPort := range addrPorts {
-			dns[hp.Hostname] = append(dns[hp.Hostname], addrPort.Addr())
+			dns[hostname] = append(dns[hostname], addrPort.Addr())
 		}
 	}
 	whitelist = dedupFunc(whitelist, netip.AddrPort.Compare)
@@ -256,7 +269,7 @@ type Args struct {
 	Help        bool
 	HealthCheck bool
 	Version     tools.NPMVersion
-	Sandbox     sandboxName
+	Sandbox     settings.Name
 	Arguments   []string
 }
 
@@ -290,7 +303,7 @@ func parseArgs(arguments []string) (Args, error) {
 	if len(positionals) > 1 {
 		return Args{}, errors.New("expected one sandbox name. Qwen arguments must follow --")
 	}
-	name, err := parseSandboxName(positionals[0])
+	name, err := settings.ParseName(positionals[0])
 	if err != nil {
 		return Args{}, err
 	}
@@ -313,13 +326,13 @@ Options:
   -h, --help              Show launcher help
 
 Arguments after -- are forwarded to Qwen Code unchanged, including -h/--help.
-Define each sandbox in ~/` + settingsPath + `. Its network list accepts
+Define each sandbox in ` + settings.DefaultPath + `. Its network list accepts
 public, private, all, and TCP/UDP host:port endpoints. Omit the list to run offline.
 
 Requires crun, pasta, the containers-common seccomp profile, Node.js, and npm.
 npm prepares the selected Qwen version on the host before the sandbox starts.
 Each sandbox keeps its own writable home at ~/.cache/qwen-box/SANDBOX by default.
-Set the endpoint and model in settings.yaml and sign in from inside the sandbox.
+Each sandbox requires an OpenAI-compatible endpoint. The model is optional.
 Configuration and packaging: https://github.com/pompon0/pompon0-qwen#readme
 `
 	if healthCheck {

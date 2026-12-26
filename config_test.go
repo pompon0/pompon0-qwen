@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -8,11 +9,12 @@ import (
 	"github.com/pompon0/pompon0-qwen/host"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
+	"golang.org/x/sys/unix"
 )
 
 func testTempDir(t *testing.T) utils.AbsPath {
 	t.Helper()
-	path, err := utils.NewAbsPath(t.TempDir())
+	path, err := utils.ResolveAbsPath(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +43,15 @@ func TestWorkspaceMountsRejectsHomeSymlinkIntoProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := workspaceMounts(config, cache.Join("qwen-box"), nil); err == nil || !strings.Contains(err.Error(), "overlaps the project") {
+	link := cache.Join("qwen-box")
+	if _, err := workspaceMounts(config, link, nil); !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("workspaceMounts() through an unresolved symlink = %v, want ELOOP", err)
+	}
+	resolved, err := utils.ResolveAbsPath(link.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspaceMounts(config, resolved, nil); err == nil || !strings.Contains(err.Error(), "overlaps the project") {
 		t.Fatalf("workspaceMounts() = %v, want sandbox home overlap", err)
 	}
 }

@@ -27,7 +27,7 @@ func Discover() (Tools, error) {
 		NPM:   "/usr/bin/npm",
 	}
 	for _, path := range []*utils.AbsPath{&t.Crun, &t.Pasta, &t.Node, &t.NPM} {
-		resolved, err := utils.NewAbsPath(path.String())
+		resolved, err := utils.ResolveAbsPath(path.String())
 		if err != nil {
 			return Tools{}, fmt.Errorf("resolve executable %s: %w", *path, err)
 		}

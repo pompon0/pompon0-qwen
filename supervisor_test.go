@@ -76,7 +76,7 @@ func testCrun(t *testing.T) (*crun.CrunConfig, bool) {
 	if err != nil {
 		t.Skip("crun is required")
 	}
-	runtime, err := utils.NewAbsPath(executable)
+	runtime, err := utils.ResolveAbsPath(executable)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func testCrun(t *testing.T) (*crun.CrunConfig, bool) {
 		t.Fatal("missing seccomp filter count")
 	}
 	setupFilters, _, _ := strings.Cut(filters, "\n")
-	launcher, err := utils.NewAbsPath(testExe)
+	launcher, err := utils.ResolveAbsPath(testExe)
 	if err != nil {
 		t.Fatal(err)
 	}

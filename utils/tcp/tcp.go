@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -142,6 +143,10 @@ func Dial(ctx context.Context, addr netip.AddrPort) (Conn, error) {
 // MaxHostnameLen is the longest hostname, in bytes, that a HostPort may carry.
 const MaxHostnameLen = 253
 
+const dnsLabelPattern = `[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?`
+
+var hostnamePattern = regexp.MustCompile(`^` + dnsLabelPattern + `(?:\.` + dnsLabelPattern + `)*\.?$`)
+
 // Host is a DNS name or an IP literal without enclosing brackets.
 type Host string
 
@@ -152,7 +157,8 @@ type HostPort struct {
 	Port     uint16
 }
 
-// Verify checks the hostname size, rejects IPv6 zones, and requires a nonzero port.
+// Verify requires a DNS hostname or an IP literal without a zone, and a
+// nonzero port.
 func (hp HostPort) Verify() error {
 	if hp.Hostname == "" {
 		return fmt.Errorf("hostname: empty")
@@ -160,8 +166,12 @@ func (hp HostPort) Verify() error {
 	if len(hp.Hostname) > MaxHostnameLen {
 		return fmt.Errorf("hostname: %d bytes exceeds %d", len(hp.Hostname), MaxHostnameLen)
 	}
-	if address, err := netip.ParseAddr(hp.Hostname.String()); err == nil && address.Zone() != "" {
-		return fmt.Errorf("hostname: IPv6 zones are unsupported")
+	if address, err := netip.ParseAddr(hp.Hostname.String()); err == nil {
+		if address.Zone() != "" {
+			return fmt.Errorf("hostname: IPv6 zones are unsupported")
+		}
+	} else if !hostnamePattern.MatchString(hp.Hostname.String()) {
+		return fmt.Errorf("hostname: invalid DNS name %q", hp.Hostname)
 	}
 	if hp.Port == 0 {
 		return fmt.Errorf("port: zero")
@@ -198,10 +208,11 @@ func ParseHostPort(hp string) (HostPort, error) {
 	if err != nil {
 		return HostPort{}, err
 	}
-	addr := HostPort{Hostname: Host(strings.ToLower(h)), Port: uint16(port)}
+	addr := HostPort{Hostname: Host(h), Port: uint16(port)}
 	if err := addr.Verify(); err != nil {
 		return HostPort{}, err
 	}
+	addr.Hostname = Host(strings.ToLower(h))
 	return addr, nil
 }
 
