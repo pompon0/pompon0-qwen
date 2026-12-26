@@ -14,7 +14,8 @@ repository is public. It is not published to the AUR yet.
 
 The package builds from source with Go 1.27.3 or later and installs the launcher
 at `/usr/bin/qwen-box`. Pacman manages its sandbox dependencies, including
-Node.js 22 or later and npm. The launcher prepares Qwen Code with npm before
+crun 1.32 or later, Node.js 22 or later, and npm. Crun 1.32 fixes interactive
+terminal line endings. The launcher prepares Qwen Code with npm before
 starting the sandbox. Run as your ordinary user on a Linux kernel with user
 namespaces, nftables, `openat2`, and recursive read-only bind mounts. The launcher
 maps the caller’s UID and GID to 0 in the setup user namespace because crun’s management
@@ -344,7 +345,9 @@ sandbox files, and live crun tests for privilege dropping, mounts, terminal
 I/O, exit status, and cancellation. The
 `--health-check` checks filesystem and network isolation, dropped privileges,
 nested namespace creation, and writable project and sandbox home directories.
-It runs the selected Qwen version with Node.js.
+It runs the selected Qwen version with Node.js and lists models from the
+configured endpoint. If a model is configured, its ID must appear in the list.
+The sandbox network policy must permit access to the endpoint.
 
 A live integration test creates and removes a rootless container using local test
 servers, checks filesystem/privilege isolation, and verifies explicit

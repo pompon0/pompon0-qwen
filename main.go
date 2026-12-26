@@ -208,6 +208,9 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		request.HealthCheck = utils.Some(cmdHealthCheck{
 			Canary:         canary,
 			EntryPoint:     installation.EntryPoint,
+			Endpoint:       selected.Endpoint,
+			APIKey:         effectiveQwenAPIKey(selected.APIKey),
+			Model:          selected.Model,
 			AllowedPublic:  policy.AllowedPublic,
 			AllowedPrivate: policy.AllowedPrivate,
 			Allowed:        policy.Allowed,
@@ -335,7 +338,7 @@ Options:
 Define each sandbox in ` + settings.DefaultPath + `. Its network list accepts
 public, private, all, and TCP/UDP host:port endpoints. Omit the list to run offline.
 
-Requires crun, pasta, the containers-common seccomp profile, Node.js, and npm.
+Requires crun 1.32 or later, pasta, the containers-common seccomp profile, Node.js, and npm.
 npm prepares the selected Qwen version on the host before the sandbox starts.
 Each sandbox keeps its own writable home at ~/.cache/qwen-box/SANDBOX by default.
 Each sandbox requires an OpenAI-compatible endpoint. The model is optional.
@@ -346,6 +349,7 @@ Configuration and packaging: https://github.com/pompon0/pompon0-qwen#readme
 
 Check filesystem, privileges, and networking isolation inside a fresh sandbox.
 Run the selected Qwen version with Node.js.
+List models from the configured endpoint and check that the configured model is listed.
 Network probes follow the selected sandbox's configuration.
 `
 	}

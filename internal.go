@@ -71,20 +71,29 @@ func (r cmdLauncher) Verify() error {
 }
 
 type cmdHealthCheck struct {
-	Canary         utils.AbsPath    `json:"canary"` // The host canary should be absent inside the container.
-	EntryPoint     string           `json:"entryPoint"`
-	AllowedPublic  bool             `json:"allowedPublic"`
-	AllowedPrivate bool             `json:"allowedPrivate"`
-	Allowed        []netip.AddrPort `json:"allowed,omitempty"`
+	Canary         utils.AbsPath        `json:"canary"` // The host canary should be absent inside the container.
+	EntryPoint     string               `json:"entryPoint"`
+	Endpoint       string               `json:"endpoint"`
+	APIKey         qwenAPIKey           `json:"apiKey"`
+	Model          utils.Option[string] `json:"model,omitzero"`
+	AllowedPublic  bool                 `json:"allowedPublic"`
+	AllowedPrivate bool                 `json:"allowedPrivate"`
+	Allowed        []netip.AddrPort     `json:"allowed,omitempty"`
 }
 
-// Verify checks the host canary path, Qwen entry point, and network probe settings.
+// Verify checks the host canary, Qwen entry point, and endpoint and network settings.
 func (r cmdHealthCheck) Verify() error {
 	if !filepath.IsAbs(r.Canary.String()) || strings.ContainsRune(r.Canary.String(), 0) {
 		return fmt.Errorf("host canary path %q must be an absolute path without NUL bytes", r.Canary)
 	}
 	if !filepath.IsLocal(r.EntryPoint) || strings.ContainsRune(r.EntryPoint, 0) {
 		return fmt.Errorf("Qwen entry point %q must be relative to the installation directory and contain no NUL bytes", r.EntryPoint)
+	}
+	if _, err := modelsURL(r.Endpoint); err != nil {
+		return err
+	}
+	if err := r.APIKey.Verify(); err != nil {
+		return err
 	}
 	for _, address := range r.Allowed {
 		if !address.IsValid() || address.Port() == 0 || address.Addr().Zone() != "" {

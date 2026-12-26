@@ -161,7 +161,9 @@ func TestCmdHealthCheckRejectsInvalidPaths(t *testing.T) {
 func TestCmdInternalVerify(t *testing.T) {
 	launcher := utils.Some(cmdLauncher{})
 	workload := utils.Some([]commandArg{"/bin/true"})
-	probe := utils.Some(cmdHealthCheck{Canary: "/tmp/host-canary", EntryPoint: "bin/qwen"})
+	probe := utils.Some(cmdHealthCheck{
+		Canary: "/tmp/host-canary", EntryPoint: "bin/qwen", Endpoint: "http://model.test/v1", APIKey: "missing",
+	})
 	for _, test := range []struct {
 		name    string
 		request cmdInternal

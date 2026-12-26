@@ -3,12 +3,15 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -88,7 +91,75 @@ func runHealthCheck(ctx context.Context, request cmdHealthCheck, output io.Write
 		return err
 	}
 	log.Printf("egress probe passed for the configured network policy")
+
+	models, err := probeModels(ctx, request.Endpoint, request.APIKey, request.Model)
+	if err != nil {
+		return fmt.Errorf("probeModels(): %w", err)
+	}
+	log.Printf("model endpoint returned %d models %q", len(models), models)
 	return nil
+}
+
+func modelsURL(endpoint string) (url.URL, error) {
+	base, err := url.Parse(endpoint)
+	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" {
+		return url.URL{}, errors.New("model endpoint must be an absolute HTTP or HTTPS URL")
+	}
+	return *base.JoinPath("models"), nil
+}
+
+// probeModels lists models using the same API key as Qwen and checks for the configured model.
+func probeModels(ctx context.Context, endpoint string, key qwenAPIKey, configured utils.Option[string]) ([]string, error) {
+	target, err := modelsURL(endpoint)
+	if err != nil {
+		return nil, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), http.NoBody)
+	if err != nil {
+		return nil, fmt.Errorf("NewRequestWithContext(models): %w", err)
+	}
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Authorization", "Bearer "+string(key))
+	client := http.Client{
+		Timeout: 8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		// http.Client wraps transport errors with the full URL, which may contain a query token.
+		if urlErr, ok := errors.AsType[*url.Error](err); ok {
+			err = urlErr.Err
+		}
+		return nil, fmt.Errorf("GET models: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET models returned HTTP %d", response.StatusCode)
+	}
+	var list struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&list); err != nil {
+		return nil, fmt.Errorf("decode model list: %w", err)
+	}
+	if list.Data == nil {
+		return nil, errors.New("model list response is missing its data array")
+	}
+	models := make([]string, len(list.Data))
+	for i, model := range list.Data {
+		if model.ID == "" {
+			return nil, fmt.Errorf("model list entry %d has no ID", i)
+		}
+		models[i] = model.ID
+	}
+	if model, ok := configured.Get(); ok && !slices.Contains(models, model) {
+		return nil, fmt.Errorf("configured model %q is missing from the endpoint model list %q", model, models)
+	}
+	return models, nil
 }
 
 // verifyCapabilities requires all five capability masks in /proc/self/status to be present and zero.

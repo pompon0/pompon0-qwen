@@ -10,14 +10,28 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils"
 )
 
-// qwenFlags sets the model, endpoint, and API key for the Qwen invocation.
-func qwenFlags(s *settings.Sandbox) ([]string, error) {
-	key := s.APIKey.Or("")
+type qwenAPIKey string
+
+func effectiveQwenAPIKey(configured utils.Option[string]) qwenAPIKey {
+	key := configured.Or("")
 	if key == "" {
 		key = "missing"
 	}
-	if strings.TrimSpace(key) == "" || strings.ContainsAny(key, "\x00\r\n") {
-		return nil, errors.New("apiKey must be nonempty and contain no NUL bytes or line breaks")
+	return qwenAPIKey(key)
+}
+
+func (key qwenAPIKey) Verify() error {
+	if strings.TrimSpace(string(key)) == "" || strings.ContainsAny(string(key), "\x00\r\n") {
+		return errors.New("apiKey must be nonempty and contain no NUL bytes or line breaks")
+	}
+	return nil
+}
+
+// qwenFlags sets the model, endpoint, and API key for the Qwen invocation.
+func qwenFlags(s *settings.Sandbox) ([]string, error) {
+	key := effectiveQwenAPIKey(s.APIKey)
+	if err := key.Verify(); err != nil {
+		return nil, err
 	}
 	var flags []string
 	if model, ok := s.Model.Get(); ok {
@@ -26,7 +40,7 @@ func qwenFlags(s *settings.Sandbox) ([]string, error) {
 		}
 		flags = append(flags, "--model="+model)
 	}
-	return append(flags, "--auth-type", "openai", "--openai-base-url", s.Endpoint, "--openai-api-key="+key), nil
+	return append(flags, "--auth-type", "openai", "--openai-base-url", s.Endpoint, "--openai-api-key="+string(key)), nil
 }
 
 // prepareQwenState creates Qwen's writable state directory in the sandbox home.

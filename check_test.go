@@ -2,13 +2,19 @@ package main
 
 import (
 	"errors"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 
+	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
 
@@ -87,5 +93,35 @@ func TestProbeEgress(t *testing.T) {
 	}
 	if err := probeEgress(t.Context(), reachable, reachable); err == nil {
 		t.Fatal("accepted a reachable blocked destination")
+	}
+}
+
+func TestProbeModels(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/openai/v1/models" {
+			t.Errorf("model request = %s %s", r.Method, r.URL.Path)
+		}
+		if r.URL.Query().Get("api-version") != "test" {
+			t.Errorf("model request did not preserve the base URL query")
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = io.WriteString(w, `{"data":[{"id":"model-a"},{"id":"model-b"}]}`)
+	}))
+	defer server.Close()
+	endpoint := server.URL + "/openai/v1/?api-version=test"
+	for _, model := range []utils.Option[string]{utils.None[string](), utils.Some("model-b")} {
+		got, err := probeModels(t.Context(), endpoint, "test-key", model)
+		if err != nil || !slices.Equal(got, []string{"model-a", "model-b"}) {
+			t.Errorf("probeModels() with model %v = %v, %v", model, got, err)
+		}
+	}
+	if _, err := probeModels(t.Context(), endpoint, "test-key", utils.Some("model-c")); err == nil || !strings.Contains(err.Error(), `configured model "model-c" is missing`) {
+		t.Errorf("probeModels() with a missing model = %v", err)
+	}
+	if _, err := probeModels(t.Context(), endpoint, "wrong-key", utils.None[string]()); err == nil || !strings.Contains(err.Error(), "HTTP 401") {
+		t.Fatalf("probeModels() with invalid credentials = %v", err)
 	}
 }
