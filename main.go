@@ -7,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
+	"log"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -67,13 +67,13 @@ func main() {
 			origin = containerLogOrigin
 		}
 	}
-	slog.SetDefault(slog.Default().With("origin", origin))
+	log.SetPrefix("origin=" + string(origin) + " ")
 	if internal {
 		// Keep newly created files and directories private. Child processes inherit the mask.
 		syscall.Umask(0o077)
 		status, err := runInternal(ctx)
 		if err != nil {
-			slog.ErrorContext(ctx, err.Error())
+			log.Printf("%v", err)
 			var ok bool
 			if status, ok = exitCode(err); !ok {
 				status = 1
@@ -95,7 +95,7 @@ func main() {
 		case *exec.ExitError, signalError:
 			os.Exit(code)
 		}
-		slog.ErrorContext(ctx, err.Error())
+		log.Printf("%v", err)
 		os.Exit(code)
 	}
 }
@@ -165,6 +165,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if err != nil {
 		return err
 	}
+	log.Printf("preparing Qwen Code %s for sandbox %q", args.Version.String(), args.Sandbox)
 	installation, err := hostConfig.Tools().InstallNPMPackage(ctx, tools.NPMPackage{
 		Name:    "@qwen-code/qwen-code",
 		Bin:     "qwen",
@@ -182,8 +183,15 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if policy.AllowedPublic || policy.AllowedPrivate || len(policy.Allowed) > 0 {
 		networkFirewall = utils.Some(policy)
 	}
+	stdin := os.Stdin
 	var request cmdContainer
 	if args.HealthCheck {
+		// The probe needs no input. Non-terminal stdin keeps crun from switching the caller's terminal to raw mode.
+		stdin, err = os.Open(os.DevNull)
+		if err != nil {
+			return fmt.Errorf("Open(health-check stdin): %w", err)
+		}
+		defer stdin.Close()
 		directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
 		if err != nil {
 			return fmt.Errorf("MkdirTemp(health check): %w", err)
@@ -229,15 +237,16 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		Firewall:         networkFirewall,
 		EtcHosts:         hosts,
 		ExtraMounts:      mounts,
-		Files:            []*os.File{os.Stdin, os.Stdout, os.Stderr, internalConfigFD: input},
+		Files:            []*os.File{stdin, os.Stdout, os.Stderr, internalConfigFD: input},
 	}
+	log.Printf("starting sandbox %q", args.Sandbox)
 	return config.Run(ctx, containerInitCommand())
 }
 
 // runHealthCheckCommand runs the probe inside the workload container.
 func runHealthCheckCommand(ctx context.Context, request cmdHealthCheck) error {
-	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{})).With("origin", containerLogOrigin)
-	ctx = withLogger(ctx, logger)
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(os.Stdout)
 	return runHealthCheck(ctx, request, os.Stdout)
 }
 
@@ -336,7 +345,7 @@ Configuration and packaging: https://github.com/pompon0/pompon0-qwen#readme
 		text = `Usage: qwen-box [options] --health-check SANDBOX
 
 Check filesystem, privileges, and networking isolation inside a fresh sandbox.
-Verify Node.js and installation/execution of the selected Qwen version.
+Run the selected Qwen version with Node.js.
 Network probes follow the selected sandbox's configuration.
 `
 	}

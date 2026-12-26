@@ -235,7 +235,7 @@ func TestCrunInitErrorReportsContainerOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(output), "origin=container") || !strings.Contains(string(output), "Start(workload)") {
+	if !strings.HasPrefix(string(output), "origin=container ") || !strings.Contains(string(output), "Start(workload)") {
 		t.Fatalf("container error log missing its origin or cause: %s", output)
 	}
 }

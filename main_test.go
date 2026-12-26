@@ -207,8 +207,8 @@ func TestSandboxSupervisorParsesArguments(t *testing.T) {
 		if (err != nil) != test.fail || !strings.Contains(string(output), test.want) {
 			t.Errorf("sandbox arguments %q: %v, output %q, want %q", test.args, err, output, test.want)
 		}
-		if test.fail && !strings.Contains(string(output), "origin=launcher") {
-			t.Errorf("launcher error log missing its origin: %s", output)
+		if test.fail && !strings.HasPrefix(string(output), "origin=launcher ") {
+			t.Errorf("launcher error log must begin with its origin: %s", output)
 		}
 	}
 }

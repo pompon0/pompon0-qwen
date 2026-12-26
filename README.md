@@ -342,9 +342,9 @@ go vet ./...
 Tests cover policy, project selection, environment filtering, Qwen configuration,
 sandbox files, and live crun tests for privilege dropping, mounts, terminal
 I/O, exit status, and cancellation. The
-`--health-check` checks actual filesystem/network isolation, writable
-project/cache/Qwen state, and Node.js and selected Qwen version execution on a
-configured Linux host.
+`--health-check` checks filesystem and network isolation, dropped privileges,
+nested namespace creation, and writable project and sandbox home directories.
+It runs the selected Qwen version with Node.js.
 
 A live integration test creates and removes a rootless container using local test
 servers, checks filesystem/privilege isolation, and verifies explicit

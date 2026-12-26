@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/netip"
 	"os"
@@ -30,14 +31,13 @@ var checkedCapabilities = [...]capabilityKind{"CapInh", "CapPrm", "CapEff", "Cap
 
 // runHealthCheck checks sandbox isolation, tool startup, and network access from inside the container.
 func runHealthCheck(ctx context.Context, request cmdHealthCheck, output io.Writer) error {
-	logger := loggerFromContext(ctx)
 	if _, err := os.Stat(request.Canary.String()); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			return errors.New("FAIL: host canary visible")
 		}
 		return fmt.Errorf("check host canary: %w", err)
 	}
-	logger.InfoContext(ctx, "host canary is hidden")
+	log.Printf("host canary is hidden")
 
 	var filesystem unix.Statfs_t
 	if err := unix.Statfs("/usr", &filesystem); err != nil {
@@ -46,17 +46,17 @@ func runHealthCheck(ctx context.Context, request cmdHealthCheck, output io.Write
 	if filesystem.Flags&unix.ST_RDONLY == 0 {
 		return errors.New("FAIL: /usr is not read-only")
 	}
-	logger.InfoContext(ctx, "system files are read-only", "path", "/usr")
+	log.Printf("system files are read-only at /usr")
 
 	if err := verifyCapabilities(); err != nil {
 		return err
 	}
-	logger.InfoContext(ctx, "all sandbox capability masks are empty")
+	log.Printf("all sandbox capability masks are empty")
 
 	if err := probeNSCreation(ctx); err != nil {
 		return err
 	}
-	logger.InfoContext(ctx, "child user and network namespaces work")
+	log.Printf("child user and network namespaces work")
 
 	cwd, err := utils.Getwd()
 	if err != nil {
@@ -66,38 +66,28 @@ func runHealthCheck(ctx context.Context, request cmdHealthCheck, output io.Write
 	if err != nil {
 		return err
 	}
-	for _, path := range []utils.AbsPath{cwd, home, home.Join(".qwen")} {
+	for _, path := range []utils.AbsPath{cwd, home} {
 		if err := probeWritableDirectory(path); err != nil {
 			return err
 		}
-		logger.InfoContext(ctx, "directory is writable", "path", path)
+		log.Printf("directory %q is writable", path)
 	}
 
 	executables, err := tools.Discover()
 	if err != nil {
-		return err
+		return fmt.Errorf("tools.Discover(): %w", err)
 	}
-	logger.InfoContext(ctx, "required executables are present")
-
-	for _, check := range []struct {
-		name    string
-		command []string
-	}{
-		{name: "Node.js", command: []string{executables.Node.String(), "--version"}},
-		{name: "Qwen", command: []string{executables.Node.String(), qwenInstallPath.Join(request.EntryPoint).String(), "--version"}},
-	} {
-		cmd := exec.CommandContext(ctx, check.command[0], check.command[1:]...)
-		cmd.Stdout, cmd.Stderr = output, output
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("check %s version: %w", check.name, err)
-		}
-		logger.InfoContext(ctx, "version command succeeded", "tool", check.name)
+	cmd := exec.CommandContext(ctx, executables.Node.String(), qwenInstallPath.Join(request.EntryPoint).String(), "--version")
+	cmd.Stdout, cmd.Stderr = output, output
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("check Qwen version: %w", err)
 	}
+	log.Printf("Qwen version command succeeded")
 
 	if err := probeNetwork(ctx, request); err != nil {
 		return err
 	}
-	logger.InfoContext(ctx, "egress probe passed for the configured network policy")
+	log.Printf("egress probe passed for the configured network policy")
 	return nil
 }
 

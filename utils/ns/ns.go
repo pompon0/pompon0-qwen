@@ -7,7 +7,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
 	"os"
@@ -53,13 +52,10 @@ func NewNetNS() (NetNS, error) {
 			done <- result{err: fmt.Errorf("AllGIDs(): %w", err)}
 			return
 		}
-		if err := setPingGroupRange(gids); err != nil {
-			if !errors.Is(err, unix.EROFS) {
-				done <- result{err: err}
-				return
-			}
-			// A nested launcher can inherit a read-only /proc/sys mount.
-			slog.Debug("cannot enable unprivileged ping sockets on read-only procfs")
+		// A nested launcher can inherit a read-only /proc/sys mount.
+		if err := setPingGroupRange(gids); err != nil && !errors.Is(err, unix.EROFS) {
+			done <- result{err: err}
+			return
 		}
 		const threadNS = "/proc/thread-self/ns/net"
 		fd, err := unix.Open(threadNS, unix.O_RDONLY|unix.O_CLOEXEC, 0)
