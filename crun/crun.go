@@ -18,9 +18,9 @@ import (
 
 	"github.com/moby/profiles/seccomp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
-	"golang.org/x/sys/unix"
 )
 
 // SeccompProfile is the containers-common profile used for the workload.
@@ -56,19 +56,46 @@ type CrunConfig struct {
 
 // Run starts the workload in the configured network namespace and waits for cleanup.
 // crun requires effective UID 0 in the launcher-created setup user namespace.
-func (config *CrunConfig) Run(ctx context.Context) (err error) {
+func (config *CrunConfig) Run(ctx context.Context) error {
 	if uid := os.Geteuid(); uid != 0 {
 		return fmt.Errorf("CrunConfig.Run requires effective UID 0 in the setup user namespace, got %d", uid)
 	}
-	files := config.Files
-	preserved := files[min(len(files), 3):]
-	terminal := false
-	// Request a TTY only when the supplied stdin and stdout are both terminals.
-	if len(files) >= 2 {
-		_, stdinErr := unix.IoctlGetTermios(int(files[0].Fd()), unix.TCGETS)
-		_, stdoutErr := unix.IoctlGetTermios(int(files[1].Fd()), unix.TCGETS)
-		terminal = stdinErr == nil && stdoutErr == nil
+	var streams terminal.Terminal
+	standardCount := copy(streams[:], config.Files)
+	preserved := config.Files[standardCount:]
+	hasTerminal := false
+	for fd, file := range config.Files {
+		tty, err := terminal.VerifyStream(file)
+		if err != nil {
+			return fmt.Errorf("verify fd %d: %w", fd, err)
+		}
+		if !tty {
+			continue
+		}
+		if fd >= standardCount {
+			return fmt.Errorf("cannot preserve terminal fd %d above stderr", fd)
+		}
+		hasTerminal = true
 	}
+	if standardCount < len(streams) {
+		null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("OpenFile(/dev/null): %w", err)
+		}
+		defer null.Close()
+		for i := range streams[standardCount:] {
+			streams[standardCount+i] = null
+		}
+	}
+	if !hasTerminal {
+		return config.run(ctx, streams, preserved)
+	}
+	return streams.WithRelay(ctx, terminal.TransportMode, func(ctx context.Context, relayed terminal.Terminal) error {
+		return config.run(ctx, relayed, preserved)
+	})
+}
+
+func (config *CrunConfig) run(ctx context.Context, standard terminal.Terminal, preserved []*os.File) (err error) {
 	path, err := os.MkdirTemp("/tmp", "qwen-box-crun-")
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(crun bundle): %w", err)
@@ -95,7 +122,7 @@ func (config *CrunConfig) Run(ctx context.Context) (err error) {
 		return fmt.Errorf("Mkdir(crun state): %w", err)
 	}
 	root := directory.Join("rootfs")
-	spec, err := config.spec(root, terminal)
+	spec, err := config.spec(root)
 	if err != nil {
 		return err
 	}
@@ -118,15 +145,10 @@ func (config *CrunConfig) Run(ctx context.Context) (err error) {
 	}
 	process := config.command(ctx, stateDir, append(runArgs, crunContainerID)...)
 	process.ExtraFiles = preserved
-	if len(files) >= 1 {
-		process.Stdin = files[0]
-	}
-	if len(files) >= 2 {
-		process.Stdout = files[1]
-	}
-	if len(files) >= 3 {
-		process.Stderr = files[2]
-	}
+	// Pass non-terminal descriptors as supplied. Terminal streams use the
+	// launcher PTY slave, which init relays to the workload's private PTY.
+	process.Stdin, process.Stdout, process.Stderr = standard[0], standard[1], standard[2]
+
 	// Let crun forward SIGTERM and reap the workload. Force-delete any surviving
 	// container state after the runtime exits, including after a partial startup.
 	process.Cancel = func() error { return process.Process.Signal(syscall.SIGTERM) }
@@ -135,11 +157,11 @@ func (config *CrunConfig) Run(ctx context.Context) (err error) {
 		return fmt.Errorf("NetNS.Start(crun run): %w", err)
 	}
 	cleanupContainer = true
-	err = process.Wait()
+	processErr := process.Wait()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return err
+	return processErr
 }
 
 // createRootFS builds the rootfs inside the private bundle and appends its bind mounts.
@@ -267,13 +289,12 @@ func (config *CrunConfig) remove(ctx context.Context, stateDir utils.AbsPath) er
 }
 
 // spec builds the OCI configuration for the generated root filesystem.
-func (config *CrunConfig) spec(root utils.AbsPath, terminal bool) (specs.Spec, error) {
+func (config *CrunConfig) spec(root utils.AbsPath) (specs.Spec, error) {
 	if err := config.User.Verify(); err != nil {
 		return specs.Spec{}, fmt.Errorf("Verify(container user): %w", err)
 	}
 	uid, gid := config.User.UID, config.User.GID
 	process := &specs.Process{
-		Terminal:        terminal,
 		User:            specs.User{UID: uid, GID: gid, Umask: new(uint32(0o077))},
 		Args:            config.Cmd,
 		Cwd:             config.WorkingDirectory.String(),

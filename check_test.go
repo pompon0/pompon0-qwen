@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
@@ -82,7 +83,7 @@ func TestProbeWritableDirectoryCleansUp(t *testing.T) {
 }
 
 func TestVerifyTerminalIsolationRejectsSharedDevpts(t *testing.T) {
-	launchDevpts, err := readDevptsFilesystemID()
+	launchDevpts, err := terminal.ReadDevPtsFilesystemID()
 	if err != nil {
 		t.Fatal(err)
 	}

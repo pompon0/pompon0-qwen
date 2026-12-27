@@ -12,9 +12,9 @@ import (
 
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
 	"github.com/pompon0/pompon0-qwen/crun"
+	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
-	"golang.org/x/sys/unix"
 )
 
 // runContainerCommand checks the sandbox before selecting a model and starting Qwen.
@@ -45,10 +45,7 @@ func runContainerCommand(ctx context.Context, request cmdContainer) (int, error)
 	}); err != nil {
 		return 0, err
 	}
-	if request.DryRun {
-		return 0, nil
-	}
-	return runContainerInit(ctx, workload)
+	return runContainerProcess(ctx, workload, request.DryRun)
 }
 
 // containerInitMount makes the launcher executable available as the container's init.
@@ -64,33 +61,28 @@ func containerInitMount() (crun.Mount, error) {
 	return crun.Mount{Host: utils.Some(launcher)}, nil
 }
 
-// runContainerInit forwards signals, reaps orphaned children, and returns the workload's exit status.
-func runContainerInit(ctx context.Context, workload []string) (int, error) {
+// executeWorkload starts the configured command, forwards signals, and reaps children.
+func executeWorkload(ctx context.Context, workload []string, files terminal.Terminal, attributes syscall.SysProcAttr, dryRun bool) (int, error) {
+	if dryRun {
+		return 0, nil
+	}
 	// Subscribe before starting the child so an early exit still triggers a reap.
 	childSignals := make(chan os.Signal, 1)
 	signal.Notify(childSignals, syscall.SIGCHLD)
 	defer signal.Stop(childSignals)
 	signals := make(chan os.Signal, 16)
 	signal.Notify(signals, syscall.SIGHUP, syscall.SIGINT, syscall.SIGQUIT,
-		syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGWINCH, syscall.SIGTSTP, syscall.SIGCONT)
+		syscall.SIGTERM, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGTSTP, syscall.SIGCONT)
 	defer signal.Stop(signals)
 
-	cmd := exec.CommandContext(ctx, workload[0], workload[1:]...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// Give the child terminal input and terminal-generated signals when init
-	// owns a controlling terminal. Keep its process group separate from init.
-	stdin := int(os.Stdin.Fd())
-	if foreground, err := unix.IoctlGetInt(stdin, unix.TIOCGPGRP); err == nil && foreground == unix.Getpgrp() {
-		cmd.SysProcAttr.Foreground = true
-		cmd.SysProcAttr.Ctty = stdin
-	}
-
-	exits, err := reaper.Default.Start(cmd)
-	if err != nil {
-		return 0, fmt.Errorf("Start(workload): %w", err)
-	}
 	return scope.Run1(ctx, func(ctx context.Context, s scope.Scope) (int, error) {
+		cmd := exec.CommandContext(ctx, workload[0], workload[1:]...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = files[0], files[1], files[2]
+		cmd.SysProcAttr = &attributes
+		exits, err := reaper.Default.Start(cmd)
+		if err != nil {
+			return 0, fmt.Errorf("Start(workload): %w", err)
+		}
 		s.SpawnBg(func() error {
 			defer reaper.Default.Unsubscribe(exits)
 			for {
@@ -113,8 +105,7 @@ func runContainerInit(ctx context.Context, workload []string) (int, error) {
 				}
 			}
 		})
-		// The reaper owns exit statuses. Its Wait consumes the workload's status
-		// while the signal task handles SIGCHLD for all children.
+		// Wait consumes the workload's status while the signal task reaps children.
 		status, err := reaper.Default.Wait(cmd, exits)
 		if err != nil {
 			if ctx.Err() != nil {

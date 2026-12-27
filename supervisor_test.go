@@ -26,6 +26,7 @@ import (
 	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
 	"github.com/pompon0/pompon0-qwen/settings"
+	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
@@ -248,7 +249,7 @@ func runTestWorkload() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	status, err := runContainerInit(context.Background(), mapSlice(workload, func(arg commandArg) string { return string(arg) }))
+	status, err := runContainerProcess(context.Background(), mapSlice(workload, func(arg commandArg) string { return string(arg) }), false)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		if code, ok := exitCode(err); ok {
@@ -273,7 +274,7 @@ func setContainerInput(config *crun.CrunConfig, input *os.File) {
 	}
 }
 
-func testContainerInit(t *testing.T, config *crun.CrunConfig, request cmdContainer) {
+func testContainerInit(t *testing.T, config *crun.CrunConfig, request cmdContainer) cmdContainer {
 	t.Helper()
 	if _, err := tools.Discover(t.Context()); err != nil {
 		t.Skipf("health-check tools unavailable: %v", err)
@@ -293,19 +294,14 @@ if (process.argv[2] === "--version") {
 `))}
 	request.Session.Canary = canary
 	request.Session.EntryPoint = entryPoint
-	request.Session.LaunchDevpts, err = readDevptsFilesystemID()
+	request.Session.LaunchDevpts, err = terminal.ReadDevPtsFilesystemID()
 	if err != nil {
 		t.Fatal(err)
 	}
 	request.Session.Selected.Endpoint = testModelEndpoint(t, config.NetNS)
 	request.Session.Selected.APIKey = utils.Some("test-key")
 	config.Cmd = containerInitCommand()
-	input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = input.Close() })
-	setContainerInput(config, input)
+	return request
 }
 
 func TestContainerPreflight(t *testing.T) {
@@ -317,12 +313,14 @@ func TestContainerPreflight(t *testing.T) {
 		name        string
 		model       utils.Option[string]
 		dryRun      bool
+		terminal    bool
 		wantArg     string
 		wantFailure bool
 	}{
 		{name: "select-first", wantArg: "--model=model-z"},
 		{name: "keep-configured", model: utils.Some("model-a"), wantArg: "--model=model-a"},
 		{name: "dry-run", dryRun: true},
+		{name: "dry-run-with-terminal", dryRun: true, terminal: true},
 		{name: "missing-model", model: utils.Some("missing-model"), wantFailure: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -331,10 +329,22 @@ func TestContainerPreflight(t *testing.T) {
 			config.Files = slices.Clone(config.Files)
 			workspace := testTempDir(t)
 			config.Mounts["/workspace"] = crun.Mount{Host: utils.Some(workspace), Writable: true}
-			testContainerInit(t, &config, cmdContainer{
+			request := testContainerInit(t, &config, cmdContainer{
 				Session: qwenSessionConfig{Selected: &settings.Sandbox{Model: test.model}}, DryRun: test.dryRun,
 			})
-			if err := config.Run(t.Context()); (err != nil) != test.wantFailure {
+			input, err := request.openRequest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer input.Close()
+			setContainerInput(&config, input)
+			if test.terminal {
+				_, slave := testCrunPTY(t)
+				config.Files[0] = slave
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if err := config.Run(ctx); (err != nil) != test.wantFailure {
 				t.Fatalf("run container = %v, want failure = %t", err, test.wantFailure)
 			}
 			data, err := workspace.Join("workload-args").ReadFile()
@@ -410,9 +420,15 @@ func TestCrunInitErrorReportsContainerOrigin(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = stderr.Close() })
 	config.Files[2] = stderr
-	testContainerInit(t, config, cmdContainer{Session: qwenSessionConfig{
+	request := testContainerInit(t, config, cmdContainer{Session: qwenSessionConfig{
 		Selected: &settings.Sandbox{Model: utils.Some("missing-model")},
 	}})
+	input, err := request.openRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	setContainerInput(config, input)
 	if err := config.Run(t.Context()); err == nil {
 		t.Fatal("container accepted a missing model")
 	}
@@ -472,6 +488,7 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 	}
 	cmd := []string{"/bin/bash", "-ec", `
 [[ $(id -u) == "$EXPECTED_UID" && $(id -g) == "$EXPECTED_GID" ]]
+[[ /proc/$$/fd/0 -ef /workspace/stdin && /proc/$$/fd/1 -ef /workspace/stdout && /proc/$$/fd/2 -ef /workspace/stderr ]]
 [[ $(readlink /proc/self/ns/net) == "$EXPECTED_NETNS" ]]
 [[ -d /sys/devices ]]
 [[ $PPID == 1 ]]
@@ -529,6 +546,23 @@ printf diagnostic >&2
 	}
 	if stat := result.Sys().(*syscall.Stat_t); stat.Uid != 0 || stat.Gid != 0 {
 		t.Fatalf("workspace write owner in setup namespace = %d:%d, want 0:0", stat.Uid, stat.Gid)
+	}
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[1])
+	socket := os.NewFile(uintptr(fds[0]), "test socket")
+	defer socket.Close()
+	files := config.Files
+	for fd := range files {
+		config.Files = slices.Clone(files)
+		config.Files[fd] = socket
+		want := fmt.Sprintf("verify fd %d: socket descriptors are unsupported", fd)
+		if err := config.Run(t.Context()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("run with socket on fd %d = %v, want %q", fd, err, want)
+		}
 	}
 }
 
@@ -709,16 +743,13 @@ func findCrunState(workspace utils.AbsPath) (string, int, error) {
 	return "", 0, errors.New("no crun state matched the workspace")
 }
 
-func TestCrunInteractiveTerminal(t *testing.T) {
-	config, ready := testCrun(t)
-	if !ready {
-		return
-	}
+func testCrunPTY(t *testing.T) (master, slave *os.File) {
+	t.Helper()
 	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer master.Close()
+	t.Cleanup(func() { _ = master.Close() })
 	fd := int(master.Fd())
 	if err := unix.IoctlSetPointerInt(fd, unix.TIOCSPTLCK, 0); err != nil {
 		t.Fatal(err)
@@ -727,24 +758,50 @@ func TestCrunInteractiveTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slave, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", pty), os.O_RDWR|unix.O_NOCTTY, 0)
+	slave, err = os.OpenFile(fmt.Sprintf("/dev/pts/%d", pty), os.O_RDWR|unix.O_NOCTTY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer slave.Close()
+	t.Cleanup(func() { _ = slave.Close() })
+	return master, slave
+}
+
+func TestCrunInteractiveTerminal(t *testing.T) {
+	config, ready := testCrun(t)
+	if !ready {
+		return
+	}
+	master, slave := testCrunPTY(t)
+	fd := int(master.Fd())
+	if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 31, Col: 97}); err != nil {
+		t.Fatal(err)
+	}
+	original, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var launchTerminal unix.Stat_t
 	if err := unix.Fstat(int(slave.Fd()), &launchTerminal); err != nil {
 		t.Fatal(err)
 	}
 	config.Environment["LAUNCH_TERMINAL_DEVICE"] = strconv.FormatUint(uint64(launchTerminal.Dev), 10)
+	config.Environment["LAUNCH_TERMINAL_INODE"] = strconv.FormatUint(launchTerminal.Ino, 10)
 	if _, err := master.WriteString("interactive input\n"); err != nil {
 		t.Fatal(err)
 	}
 	config.Files = []*os.File{slave, slave, slave}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	run := func(ctx context.Context, args []string) error {
+		config.Cmd = testWorkloadCommand()
+		setContainerInput(config, testWorkloadInput(t, args))
+		return config.Run(ctx)
+	}
 	cmd := []string{"/bin/bash", "-ec", `
 [[ -t 0 && -t 1 && -t 2 ]]
+[[ /proc/1/fd/0 -ef /proc/1/fd/1 && /proc/1/fd/0 -ef /proc/1/fd/2 ]]
+[[ $(stat -Lc %d /proc/1/fd/0) == "$LAUNCH_TERMINAL_DEVICE" ]]
+[[ $(stat -Lc %i /proc/1/fd/0) != "$LAUNCH_TERMINAL_INODE" ]]
 pts_device=$(stat -Lc %d /dev/pts)
 [[ $pts_device != "$LAUNCH_TERMINAL_DEVICE" ]]
 [[ $(stat -Lc %d "/proc/$$/fd/0") == "$pts_device" ]]
@@ -754,14 +811,83 @@ pts_device=$(stat -Lc %d /dev/pts)
 read -r _ _ _ _ pgrp _ _ foreground _ < "/proc/$$/stat"
 [[ $pgrp == "$foreground" ]]
 read -r line
+[[ $(stty size) == "31 97" ]]
+touch resize-ready
+for ((i=0;i<200;i++)); do
+    [[ $(stty size) == "33 101" ]] && break
+    sleep .01
+done
+[[ $(stty size) == "33 101" ]]
 printf '%s' "$line" > result
 `, "pty-probe", "\xff raw argument"}
-	testContainerWorkload(t, config, cmd)
-	if err := config.Run(ctx); err != nil {
+	workspace := config.Mounts["/workspace"].Host.OrPanic("missing workspace host path")
+	if err := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
+		s.Spawn(func() error {
+			for {
+				if _, err := os.Stat(workspace.Join("resize-ready").String()); err == nil {
+					break
+				} else if !os.IsNotExist(err) {
+					return err
+				}
+				if err := utils.Sleep(ctx, 10*time.Millisecond); err != nil {
+					return err
+				}
+			}
+			if err := unix.IoctlSetWinsize(int(slave.Fd()), unix.TIOCSWINSZ, &unix.Winsize{Row: 33, Col: 101}); err != nil {
+				return err
+			}
+			return unix.Kill(os.Getpid(), unix.SIGWINCH)
+		})
+		return run(ctx, cmd)
+	}); err != nil {
+		var data [4096]byte
+		if poll, _ := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 0); poll > 0 {
+			n, _ := unix.Read(fd, data[:])
+			if n > 0 {
+				t.Logf("terminal output: %s", data[:n])
+			}
+		}
 		t.Fatal(err)
+	}
+	if restored, err := unix.IoctlGetTermios(int(slave.Fd()), unix.TCGETS); err != nil || *restored != *original {
+		t.Fatalf("launch terminal mode was not restored: %v, %v", restored, err)
 	}
 	if data, err := config.Mounts["/workspace"].Host.OrPanic("missing workspace host path").Join("result").ReadFile(); err != nil || string(data) != "interactive input" {
 		t.Fatalf("interactive input = %q, %v", data, err)
+	}
+
+	output, err := os.Create(testTempDir(t).Join("redirected-stdout").String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	if _, err := master.WriteString("redirected input\n"); err != nil {
+		t.Fatal(err)
+	}
+	config.Files = []*os.File{slave, output, slave}
+	if err := run(ctx, []string{"/bin/bash", "-ec", `
+[[ -t 0 && -f /proc/$$/fd/1 && -t 2 ]]
+[[ /proc/$$/fd/0 -ef /proc/$$/fd/2 ]]
+[[ /proc/1/fd/0 -ef /proc/1/fd/2 && /proc/1/fd/1 -ef /proc/$$/fd/1 ]]
+[[ $(stat -Lc %d /proc/1/fd/0) == "$LAUNCH_TERMINAL_DEVICE" ]]
+[[ $(stat -Lc %i /proc/1/fd/0) != "$LAUNCH_TERMINAL_INODE" ]]
+pts_device=$(stat -Lc %d /dev/pts)
+[[ $pts_device != "$LAUNCH_TERMINAL_DEVICE" ]]
+[[ $(stat -Lc %d "/proc/$$/fd/0") == "$pts_device" ]]
+[[ ! -e /proc/$$/fd/4 ]]
+read -r line
+printf '%s' "$line"
+printf 'terminal diagnostic\n' >&2
+`}); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(output.Name()); err != nil || string(data) != "redirected input" {
+		t.Fatalf("redirected stdout = %q, %v", data, err)
+	}
+	config.Files[0], config.Files[2] = output, output
+	config.Files = append(config.Files, slave)
+	if err := config.Run(ctx); err == nil || !strings.Contains(err.Error(), "terminal fd 4 above stderr") {
+		t.Fatalf("run with terminal on fd 4 = %v, want rejection", err)
 	}
 }
 

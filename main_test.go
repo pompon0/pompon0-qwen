@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"os"
 	"os/exec"
 	"reflect"
 	"slices"
@@ -17,7 +18,39 @@ import (
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
+	"golang.org/x/sys/unix"
 )
+
+func TestInheritedTerminalIsCloseOnExec(t *testing.T) {
+	const child = "QWEN_TEST_INHERITED_TERMINAL"
+	if os.Getenv(child) == "1" {
+		if _, err := unix.IoctlGetTermios(3, unix.TCGETS); err != nil {
+			t.Fatalf("expected a terminal on inherited fd 3: %v", err)
+		}
+		if err := markInheritedFilesCloseOnExec(); err != nil {
+			t.Fatal(err)
+		}
+		if err := exec.CommandContext(t.Context(), "/bin/bash", "-ec", `[[ ! -e /proc/$$/fd/3 ]]`).Run(); err != nil {
+			t.Fatalf("child inherited the terminal: %v", err)
+		}
+		return
+	}
+	terminal, err := os.OpenFile("/dev/ptmx", os.O_RDWR|unix.O_NOCTTY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer terminal.Close()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), executable, "-test.run=^TestInheritedTerminalIsCloseOnExec$")
+	cmd.Env = append(cmd.Environ(), child+"=1")
+	cmd.ExtraFiles = []*os.File{terminal}
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("check inherited terminal: %v\n%s", err, output)
+	}
+}
 
 func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
 	processErr := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 23").Run()

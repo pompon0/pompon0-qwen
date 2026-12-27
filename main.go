@@ -20,12 +20,14 @@ import (
 	"github.com/pompon0/pompon0-qwen/host"
 	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/settings"
+	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"github.com/pompon0/pompon0-qwen/utils/tcp"
 	"github.com/spf13/pflag"
+	"golang.org/x/sys/unix"
 )
 
 // qwenInstallPath is the container path for the read-only Qwen installation.
@@ -68,6 +70,10 @@ func main() {
 		}
 	}
 	log.SetPrefix("origin=" + string(origin) + " ")
+	if err := markInheritedFilesCloseOnExec(); err != nil {
+		log.Printf("%v", err)
+		os.Exit(1)
+	}
 	if internal {
 		// Keep newly created files and directories private. Child processes inherit the mask.
 		syscall.Umask(0o077)
@@ -98,6 +104,31 @@ func main() {
 		log.Printf("%v", err)
 		os.Exit(code)
 	}
+}
+
+// markInheritedFilesCloseOnExec marks every open FD above stderr at startup.
+// Close-on-exec leaves the FD usable in this process and closes it when a child
+// execs another program. Go's exec.Cmd can otherwise pass through inherited FDs
+// even when they are absent from ExtraFiles.
+//
+// The sweep only affects FDs that are already open. Go's file, pipe, and socket
+// APIs set close-on-exec when creating FDs. Raw syscalls must request it
+// atomically, such as with O_CLOEXEC, MFD_CLOEXEC, or MSG_CMSG_CLOEXEC.
+//
+// On Linux, Go creates the child with clone or clone3. The child remaps its
+// descriptors before calling execve. ExtraFiles[i] becomes FD 3+i, regardless
+// of its number in the parent. The child moves any FDs it still needs out of the
+// way, then uses dup3 with flags 0 to map each FD without close-on-exec. If an FD
+// is already at its target number, the child clears close-on-exec on it directly.
+// The parent's descriptor table stays untouched.
+//
+// The launcher uses the first ExtraFiles slot for the internal request. The
+// receiving process marks FD 3 again at startup, then reads and closes it.
+func markInheritedFilesCloseOnExec() error {
+	if err := unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC); err != nil {
+		return fmt.Errorf("CloseRange(inherited descriptors, CLOEXEC): %w", err)
+	}
+	return nil
 }
 
 func runInterruptible(ctx context.Context, run func(context.Context) error) error {
@@ -183,15 +214,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if policy.AllowedPublic || policy.AllowedPrivate || len(policy.Allowed) > 0 {
 		networkFirewall = utils.Some(policy)
 	}
-	stdin := os.Stdin
-	if args.DryRun {
-		// The probe needs no input. Non-terminal stdin keeps crun from switching the caller's terminal to raw mode.
-		stdin, err = os.Open(os.DevNull)
-		if err != nil {
-			return fmt.Errorf("Open(dry-run stdin): %w", err)
-		}
-		defer stdin.Close()
-	}
+	streams := terminal.StdTerminal()
 	directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(health check): %w", err)
@@ -205,9 +228,9 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if err != nil {
 		return err
 	}
-	launchDevpts, err := readDevptsFilesystemID()
+	launchDevpts, err := terminal.ReadDevPtsFilesystemID()
 	if err != nil {
-		return fmt.Errorf("readDevptsFilesystemID(launcher): %w", err)
+		return fmt.Errorf("ReadDevPtsFilesystemID(launcher): %w", err)
 	}
 	request := cmdContainer{
 		DryRun: args.DryRun,
@@ -219,11 +242,6 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 			Policy:       policy,
 		},
 	}
-	input, err := openInternalRequest(cmdInternal{Container: utils.Some(request)})
-	if err != nil {
-		return err
-	}
-	defer input.Close()
 	mounts, err := workspaceMounts(hostConfig, selected.Home, map[utils.AbsPath]crun.Mount{
 		qwenInstallPath:     {Host: utils.Some(installation.Directory)},
 		sandboxLauncherPath: initMount,
@@ -231,6 +249,11 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 	if err != nil {
 		return err
 	}
+	input, err := request.openRequest()
+	if err != nil {
+		return err
+	}
+	defer input.Close()
 	config := &sandbox.Config{
 		Home:             hostConfig.Home(),
 		WorkingDirectory: hostConfig.WD(),
@@ -240,7 +263,7 @@ func runSandboxCommand(ctx context.Context, user ns.User, arguments []string) er
 		Firewall:         networkFirewall,
 		EtcHosts:         hosts,
 		ExtraMounts:      mounts,
-		Files:            []*os.File{stdin, os.Stdout, os.Stderr, internalConfigFD: input},
+		Files:            []*os.File{streams[0], streams[1], streams[2], input},
 	}
 	log.Printf("starting sandbox %q", args.Sandbox)
 	return config.Run(ctx, containerInitCommand())

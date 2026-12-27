@@ -308,9 +308,10 @@ Remote MCP services have their own scope.
 
 The bundle points to the read-only root filesystem and sets the UID and GID
 mappings, working directory, namespaces, mounts, and security settings described
-above. It sets `process.terminal` when the supplied stdin and stdout are both
-terminals. crun runs with an empty environment. The workload receives the
-selected environment from the OCI bundle.
+above.
+
+crun runs with an empty environment. The workload receives its environment from
+the OCI bundle.
 
 The launcher runs pasta separately with these options. [pasta manual](https://man.archlinux.org/man/passt.1.en)
 
@@ -337,6 +338,103 @@ The launcher runs pasta separately with these options. [pasta manual](https://ma
 | `LANG=C.UTF-8` | Gives programs a predictable UTF-8 locale. |
 | `TERM` | Preserves the caller’s terminal type and defaults to `xterm-256color` when unset. |
 | `TMPDIR=/tmp` | Directs workload temporary files to the container’s writable tmpfs. |
+
+## Terminal I/O and file descriptors
+
+An open FD gives access to its resource even when its path is hidden by the
+sandbox. A host terminal FD would let the workload read from the host input
+queue and change settings such as echo and raw mode. Those changes could affect
+the shell after Qwen exits. Qwen Box keeps the host terminal FDs outside the
+container and relays terminal bytes through two separate PTYs. Output bytes,
+including escape sequences, still reach the host terminal.
+
+```text
+host TTY <-> launcher relay <-> launcher PTY <-> init relay <-> workload PTY
+```
+
+The launcher identifies which of FDs 0, 1, and 2 are terminals and requires
+those FDs to refer to the same terminal. It allocates the first PTY on the
+host’s existing `/dev/pts`, adding another visible terminal device. Host
+processes with permission to open that slave can read forwarded input or write
+to the relay output. crun passes the first slave in the terminal
+slots with OCI terminal allocation disabled. Init discovers those slots from
+the inherited FDs, so no console socket or terminal-slot metadata is needed.
+It allocates the second PTY on the container’s private
+`/dev/pts` and uses its slave for the workload’s terminal slots and controlling
+terminal. Programs can therefore open `/dev/tty` and find the slave in their
+own `/dev/pts`.
+Each hop uses one bidirectional PTY even when only some standard streams are
+terminals. `Terminal.WithRelay` gives the child callback its effective stdio
+after the relay sets the initial size. The relay propagates later
+`SIGWINCH` updates. The launcher PTY carries raw
+bytes. The workload PTY
+leaves newline conversion to the host terminal so output is processed once.
+Init preflight writes to the launcher PTY. A dry run uses the same standard
+descriptors and prepares both PTYs when needed, then skips starting the workload.
+
+Redirected regular files, pipes, FIFOs, and `/dev/null` pass through directly.
+That gives the workload the access the caller supplied, including the shared
+status flags and file offset where applicable. crun’s launcher validates every
+descriptor it passes, including explicitly preserved FDs above stderr.
+Terminals are restricted to standard I/O. Other descriptor types, including
+sockets and PTY masters, are rejected pending security review. Qwen Box marks
+inherited FDs above stderr close-on-exec at startup and explicitly passes the
+internal configuration on FD 3. Init closes that FD after reading it. Preflight
+checks that the container’s `/dev/pts` has a different filesystem device ID
+from the host’s and that no terminal appears above stderr.
+
+### Relay handles and shutdown
+
+Each relay opens `/dev/ptmx` read-write and nonblocking in its own mount
+namespace. Opening that device
+allocates a new pair, even through `/proc/self/fd/N`. `WithRelay` copies the
+initial size, then opens and configures the slave before starting the copy
+tasks. It uses `TIOCGPTPEER` to open the slave as a blocking file without a
+path and closes it after the child callback returns.
+[Linux PTY ioctls](https://man7.org/linux/man-pages/man2/TIOCPKT.2const.html)
+Raw terminal mode controls how bytes are processed, independently of
+`O_NONBLOCK`. [Linux `pts(4)`](https://man7.org/linux/man-pages/man4/pts.4.html) · [Linux `termios(3)`](https://man7.org/linux/man-pages/man3/termios.3.html)
+
+The relay reopens the upstream terminal through `/proc/self/fd/N` as one
+read-write, nonblocking handle. That gives it a separate open file description
+while preserving the flags on the caller’s original FD. A duplicated FD would
+share the caller’s status flags. Go’s `os.File.Fd()` can switch a Go-managed
+file to blocking mode on Unix. The relay uses `SyscallConn.Control` when it
+needs the number without changing those flags. With nonblocking handles, Go
+parks the copy goroutines in its I/O poller when the kernel would block. Closing
+the master and reopened TTY wakes those waits. A blocking Linux read can keep its own reference to
+the open file and wait after another thread closes the FD.
+[Linux `dup(2)`](https://man7.org/linux/man-pages/man2/dup.2.html) · [Linux `close(2)`](https://man7.org/linux/man-pages/man2/close.2.html#CAVEATS)
+
+Each supervisor keeps its copy of the downstream slave open until the process
+it supervises returns. When the last slave FD closes, the Linux PTY master
+returns `EIO` after any buffered output. Both copy tasks treat `EIO` and
+`os.ErrClosed` as endpoint closure and can finish independently. The supervising scope controls
+shutdown. Cancellation closes the master and reopened TTY immediately, so
+buffered output can be lost. Once the copy tasks stop, the relay restores
+the TTY mode through the original descriptor.
+
+Each relay forwards input when stdin is a terminal. It switches the upstream
+terminal to raw input mode if needed and restores the original settings after
+the copy tasks stop. The transport slave goes through raw-mode setup twice.
+The launcher configures raw input and disables output processing when it opens
+the slave. Later, with terminal stdin, container init runs its raw-input setup
+on that same slave as the upstream terminal. The second pass skips writing the
+settings if the slave is already in raw input mode.
+
+The host terminal retains its original settings until the launcher starts the
+relay. Keystrokes during startup can be echoed, buffered, edited, or interpreted
+as signals under those settings. Entering raw mode cannot undo those effects,
+and any unread bytes can reach the workload once forwarding starts.
+
+When stdin is redirected and an output is a terminal,
+the relay discards terminal input as it becomes readable and continues to
+forward output. It preserves the host terminal’s input settings in this case
+so Ctrl+C can still send `SIGINT` to Qwen Box when signal handling is enabled.
+With terminal stdin, Ctrl+C is forwarded to the workload PTY as a byte.
+Qwen Box performs no terminal input flush on exit. Bytes it
+never read, including an unfinished line in canonical mode, can remain queued
+for the shell.
 
 ## Validation
 

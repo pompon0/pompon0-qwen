@@ -11,6 +11,7 @@ import (
 
 	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/settings"
+	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/sys/unix"
@@ -74,7 +75,7 @@ func (r cmdLauncher) Verify() error {
 type qwenSessionConfig struct {
 	Canary       utils.AbsPath // The host canary should be absent inside the container.
 	EntryPoint   string
-	LaunchDevpts devptsFilesystemID
+	LaunchDevpts terminal.FilesystemID
 	Selected     *settings.Sandbox
 	Policy       firewall.Firewall
 }
@@ -108,6 +109,10 @@ func (r qwenSessionConfig) Verify() error {
 type cmdContainer struct {
 	Session qwenSessionConfig
 	DryRun  bool
+}
+
+func (r cmdContainer) openRequest() (*os.File, error) {
+	return openInternalRequest(cmdInternal{Container: utils.Some(r)})
 }
 
 type cmdInternal struct {
