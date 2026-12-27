@@ -486,6 +486,11 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Environment["EXPECTED_HOSTNAME"] = hostname
 	cmd := []string{"/bin/bash", "-ec", `
 [[ $(id -u) == "$EXPECTED_UID" && $(id -g) == "$EXPECTED_GID" ]]
 [[ /proc/$$/fd/0 -ef /workspace/stdin && /proc/$$/fd/1 -ef /workspace/stdout && /proc/$$/fd/2 -ef /workspace/stderr ]]
@@ -495,13 +500,25 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 grep -zFxq -- --internal /proc/1/cmdline
 [[ -d "$HOME/.qwen" ]]
 printf settings > "$HOME/.qwen/settings.json"
-[[ $(hostname) == qwen-box ]]
+[[ $(hostname) == "$EXPECTED_HOSTNAME" ]]
 [[ $(umask) == 0077 ]]
 grep -q $'^NoNewPrivs:\t1$' /proc/self/status
 grep -q $'^Seccomp:\t2$' /proc/self/status
 (( $(awk '$1 == "Seccomp_filters:" {print $2}' /proc/self/status) > SETUP_FILTERS ))
 [[ $(grep -c $'^Cap[[:alpha:]]\{3\}:\t0000000000000000$' /proc/self/status) == 5 ]]
-unshare --user --map-current-user --net true
+ping_range=/proc/sys/net/ipv4/ping_group_range
+outer_value=$(cat "$ping_range")
+if { printf '%s\n' "$outer_value" > "$ping_range"; } 2>/dev/null; then
+    echo "workload can write outer namespace ping_group_range" >&2
+    exit 1
+fi
+unshare --user --map-root-user --net /bin/bash -ec '
+    gid=$(id -g)
+    printf "%s %s\n" "$gid" "$gid" > "$1"
+    read -r low high < "$1"
+    [[ $low == "$gid" && $high == "$gid" ]]
+' ping-probe "$ping_range"
+[[ $(cat "$ping_range") == "$outer_value" ]]
 [[ $PWD == /workspace && $(cat overlay) == "read-only configuration" ]]
 [[ $(cat inline) == "inline configuration" && -f empty && ! -s empty ]]
 printf writable > empty

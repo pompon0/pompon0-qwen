@@ -306,10 +306,12 @@ func (config *CrunConfig) spec(root utils.AbsPath) (specs.Spec, error) {
 	}
 
 	spec := specs.Spec{
-		Version:  "1.0.2",
-		Root:     &specs.Root{Path: root.String(), Readonly: true},
-		Process:  process,
-		Hostname: "qwen-box",
+		Version: "1.0.2",
+		Root:    &specs.Root{Path: root.String(), Readonly: true},
+		Process: process,
+		// A nested crun inherits the outer seccomp filter, which denies
+		// sethostname even in a new UTS namespace. Leave the inherited name.
+		// Hostname: "qwen-box",
 		// crun creates these mount points when applying the OCI configuration.
 		Mounts: []specs.Mount{
 			{Destination: "/proc", Type: "proc", Source: "proc", Options: []string{"nosuid", "noexec", "nodev"}},
@@ -338,7 +340,7 @@ func (config *CrunConfig) spec(root utils.AbsPath) (specs.Spec, error) {
 				"/proc/sched_debug", "/proc/scsi", "/proc/timer_list", "/proc/timer_stats",
 				"/sys/firmware", "/sys/devices/virtual/powercap",
 			},
-			ReadonlyPaths: []string{"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger"},
+			ReadonlyPaths: []string{"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sysrq-trigger"},
 		},
 	}
 	// Translate the distribution's containers-common profile to OCI seccomp
