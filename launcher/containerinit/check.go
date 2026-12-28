@@ -1,4 +1,4 @@
-package main
+package containerinit
 
 import (
 	"bufio"
@@ -20,14 +20,13 @@ import (
 	"time"
 
 	"github.com/pompon0/pompon0-qwen/firewall"
+	"github.com/pompon0/pompon0-qwen/launcher/containerinit/config"
 	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/sys/unix"
 )
-
-const sandboxLauncherPath utils.AbsPath = "/opt/qwen-box"
 
 type capabilityKind string
 type capabilityMask uint64
@@ -40,7 +39,7 @@ type healthCheckResult struct {
 }
 
 // runHealthCheck checks sandbox isolation, tool startup, and network access, and returns the endpoint's model IDs.
-func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheckResult, error) {
+func runHealthCheck(ctx context.Context, session config.Session) (healthCheckResult, error) {
 	if _, err := os.Stat(session.Canary.String()); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			return healthCheckResult{}, errors.New("FAIL: host canary visible")
@@ -58,7 +57,7 @@ func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheck
 	}
 	log.Printf("system files are read-only at /usr")
 
-	if err := verifyCapabilities(); err != nil {
+	if err := VerifyCapabilities(); err != nil {
 		return healthCheckResult{}, err
 	}
 	log.Printf("all sandbox capability masks are empty")
@@ -68,10 +67,16 @@ func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheck
 	}
 	log.Printf("sandbox terminal filesystem is isolated")
 
-	if err := probeNSCreation(ctx); err != nil {
+	if err := ProbeNSCreation(ctx); err != nil {
 		return healthCheckResult{}, err
 	}
 	log.Printf("child user and network namespaces work")
+
+	// The namespace probe needs to write the child's UID and GID maps. After
+	// it finishes, protect the reply socket before running any Qwen code.
+	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+		return healthCheckResult{}, fmt.Errorf("Prctl(PR_SET_DUMPABLE): %w", err)
+	}
 
 	cwd, err := utils.Getwd()
 	if err != nil {
@@ -82,7 +87,7 @@ func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheck
 		return healthCheckResult{}, err
 	}
 	for _, path := range []utils.AbsPath{cwd, home} {
-		if err := probeWritableDirectory(path); err != nil {
+		if err := ProbeWritableDirectory(path); err != nil {
 			return healthCheckResult{}, err
 		}
 		log.Printf("directory %q is writable", path)
@@ -92,7 +97,7 @@ func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheck
 	if err != nil {
 		return healthCheckResult{}, fmt.Errorf("tools.Discover(): %w", err)
 	}
-	cmd := exec.CommandContext(ctx, executables.Node.String(), qwenInstallPath.Join(session.EntryPoint).String(), "--version")
+	cmd := exec.CommandContext(ctx, executables.Node.String(), config.InstallPath.Join(session.EntryPoint).String(), "--version")
 	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return healthCheckResult{}, fmt.Errorf("check Qwen version: %w", err)
@@ -105,7 +110,7 @@ func runHealthCheck(ctx context.Context, session qwenSessionConfig) (healthCheck
 	log.Printf("network isolation checks passed")
 
 	selected := session.Selected
-	models, err := probeModels(ctx, selected.Endpoint, effectiveQwenAPIKey(selected.APIKey), selected.Model)
+	models, err := probeModels(ctx, selected.Endpoint, config.EffectiveAPIKey(selected.APIKey), selected.Model)
 	if err != nil {
 		return healthCheckResult{}, fmt.Errorf("probeModels(): %w", err)
 	}
@@ -137,17 +142,9 @@ func verifyTerminalIsolation(launchDevpts terminal.FilesystemID) error {
 	return nil
 }
 
-func modelsURL(endpoint string) (url.URL, error) {
-	base, err := url.Parse(endpoint)
-	if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" {
-		return url.URL{}, errors.New("model endpoint must be an absolute HTTP or HTTPS URL")
-	}
-	return *base.JoinPath("models"), nil
-}
-
 // probeModels lists models using the same API key as Qwen and checks for the configured model.
-func probeModels(ctx context.Context, endpoint string, key qwenAPIKey, configured utils.Option[string]) ([]string, error) {
-	target, err := modelsURL(endpoint)
+func probeModels(ctx context.Context, endpoint string, key config.APIKey, configured utils.Option[string]) ([]string, error) {
+	target, err := config.ModelsURL(endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -199,8 +196,8 @@ func probeModels(ctx context.Context, endpoint string, key qwenAPIKey, configure
 	return models, nil
 }
 
-// verifyCapabilities requires all five capability masks in /proc/self/status to be present and zero.
-func verifyCapabilities() error {
+// VerifyCapabilities requires all five capability masks in /proc/self/status to be present and zero.
+func VerifyCapabilities() error {
 	status, err := os.Open("/proc/self/status")
 	if err != nil {
 		return fmt.Errorf("Open(/proc/self/status): %w", err)
@@ -241,9 +238,9 @@ func verifyCapabilities() error {
 	return nil
 }
 
-// probeNSCreation starts a probe in new user and network namespaces with a single UID and GID mapping.
-func probeNSCreation(ctx context.Context) error {
-	attrs, err := rootNamespaceAttrs(ns.GetUser(), unix.CLONE_NEWUSER|unix.CLONE_NEWNET)
+// ProbeNSCreation starts a probe in new user and network namespaces with a single UID and GID mapping.
+func ProbeNSCreation(ctx context.Context) error {
+	attrs, err := ns.RootAttrs(ns.GetUser(), unix.CLONE_NEWUSER|unix.CLONE_NEWNET)
 	if err != nil {
 		return err
 	}
@@ -252,8 +249,8 @@ func probeNSCreation(ctx context.Context) error {
 	return cmd.Run()
 }
 
-// probeWritableDirectory probes write access with a temporary file.
-func probeWritableDirectory(path utils.AbsPath) error {
+// ProbeWritableDirectory probes write access with a temporary file.
+func ProbeWritableDirectory(path utils.AbsPath) error {
 	file, err := os.CreateTemp(path.String(), ".qwen-box-probe-*")
 	if err != nil {
 		return fmt.Errorf("check writable directory %s: %w", path, err)
@@ -287,7 +284,7 @@ func probeNetwork(ctx context.Context, policy firewall.Firewall) error {
 	blocked = slices.DeleteFunc(blocked, func(address netip.AddrPort) bool {
 		return slices.Contains(policy.Allowed, address)
 	})
-	return probeEgress(ctx, blocked, nil)
+	return ProbeEgress(ctx, blocked, nil)
 }
 
 // probeTCP checks that a TCP connection can be established and closes it immediately.
@@ -300,9 +297,9 @@ func probeTCP(ctx context.Context, address netip.AddrPort) error {
 	return connection.Close()
 }
 
-// probeEgress expects every blocked destination to be rejected and, if allowed
+// ProbeEgress expects every blocked destination to be rejected and, if allowed
 // is nonempty, at least one allowed destination to be reachable.
-func probeEgress(ctx context.Context, blocked, allowed []netip.AddrPort) error {
+func ProbeEgress(ctx context.Context, blocked, allowed []netip.AddrPort) error {
 	for _, address := range blocked {
 		err := probeTCP(ctx, address)
 		if err == nil {
@@ -324,13 +321,4 @@ func probeEgress(ctx context.Context, blocked, allowed []netip.AddrPort) error {
 		}
 	}
 	return fmt.Errorf("FAIL: allowed TCP: %w", errors.Join(failures...))
-}
-
-// writeHostCanary creates the diagnostic file outside the container rootfs.
-func writeHostCanary(directory utils.AbsPath) (utils.AbsPath, error) {
-	canary := directory.Join("host-canary")
-	if err := os.WriteFile(canary.String(), nil, 0o600); err != nil {
-		return "", fmt.Errorf("WriteFile(host-canary): %w", err)
-	}
-	return canary, nil
 }

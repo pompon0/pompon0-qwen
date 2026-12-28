@@ -1,4 +1,4 @@
-package main
+package launcher
 
 import (
 	"context"
@@ -18,6 +18,9 @@ import (
 	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/host"
+	"github.com/pompon0/pompon0-qwen/internal/entrypoint"
+	"github.com/pompon0/pompon0-qwen/launcher/containerinit"
+	initconfig "github.com/pompon0/pompon0-qwen/launcher/containerinit/config"
 	"github.com/pompon0/pompon0-qwen/sandbox"
 	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/utils"
@@ -28,14 +31,12 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	// The launcher re-executes the test binary for sandbox supervision and container init.
-	// Use the production entry point before Go's test flag parser runs.
-	if len(os.Args) > 1 && os.Args[1] == internalFlag {
-		if len(os.Args) == 3 && os.Args[2] == testWorkloadFlag {
-			os.Exit(runTestWorkload())
-		}
-		main()
-		return
+	if status, handled := entrypoint.Run(); handled {
+		os.Exit(status)
+	}
+	// Re-exec this test binary for fixture workloads that exercise PID 1.
+	if len(os.Args) == 2 && os.Args[1] == testWorkloadFlag {
+		os.Exit(runTestWorkload())
 	}
 	os.Exit(m.Run())
 }
@@ -92,7 +93,11 @@ func TestCrunIntegration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			initMount, err := containerInitMount()
+			testExe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			exe, err := utils.ResolveAbsPath(testExe)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -132,8 +137,8 @@ func TestCrunIntegration(t *testing.T) {
 				t.Fatal(err)
 			}
 			mounts, err := workspaceMounts(hostConfig, sandboxHome, map[utils.AbsPath]crun.Mount{
-				qwenInstallPath:     {Host: utils.Some(installation)},
-				sandboxLauncherPath: initMount,
+				initconfig.InstallPath: {Host: utils.Some(installation)},
+				sandboxLauncherPath:    {Host: utils.Some(exe)},
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -149,7 +154,7 @@ func TestCrunIntegration(t *testing.T) {
 				}),
 				EtcHosts:    hosts,
 				ExtraMounts: mounts,
-				Files:       []*os.File{os.Stdin, os.Stdout, os.Stderr, internalConfigFD: input},
+				Files:       []*os.File{os.Stdin, os.Stdout, os.Stderr, input},
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
@@ -241,10 +246,10 @@ func TestCrunProbe(t *testing.T) {
 	if fmt.Sprint(user.UID) != os.Getenv("POMPON_TEST_UID") || fmt.Sprint(user.GID) != os.Getenv("POMPON_TEST_GID") {
 		t.Fatalf("sandbox did not preserve the caller's UID:GID, got %d:%d", user.UID, user.GID)
 	}
-	if err := verifyCapabilities(); err != nil {
+	if err := containerinit.VerifyCapabilities(); err != nil {
 		t.Fatal(err)
 	}
-	if err := probeNSCreation(t.Context()); err != nil {
+	if err := containerinit.ProbeNSCreation(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var filesystem unix.Statfs_t
@@ -263,7 +268,7 @@ func TestCrunProbe(t *testing.T) {
 	if filesystem.Flags&unix.ST_RDONLY == 0 {
 		t.Fatal("host /usr is writable")
 	}
-	installationProbe := qwenInstallPath.Join("installation-probe")
+	installationProbe := initconfig.InstallPath.Join("installation-probe")
 	if data, err := installationProbe.ReadFile(); err != nil || string(data) != "installation" {
 		t.Fatalf("Qwen installation is missing: %q, %v", data, err)
 	}
@@ -295,7 +300,7 @@ func TestCrunProbe(t *testing.T) {
 		t.Fatalf("sandbox working directory %q differs from host %q", cwd, os.Getenv("POMPON_TEST_CWD"))
 	}
 	for _, directory := range []utils.AbsPath{cwd, home, home.Join(".qwen")} {
-		if err := probeWritableDirectory(directory); err != nil {
+		if err := containerinit.ProbeWritableDirectory(directory); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -346,7 +351,7 @@ func TestCrunProbe(t *testing.T) {
 		t.Fatal("allowed UDP endpoint was blocked", err)
 	}
 	denied := netip.MustParseAddrPort(os.Getenv("POMPON_TEST_DENIED"))
-	if err := probeEgress(t.Context(), []netip.AddrPort{denied}, []netip.AddrPort{model}); err != nil {
+	if err := containerinit.ProbeEgress(t.Context(), []netip.AddrPort{denied}, []netip.AddrPort{model}); err != nil {
 		t.Fatal(err)
 	}
 	err = exchangeUDP(t.Context(), denied.String())

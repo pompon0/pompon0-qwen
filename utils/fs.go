@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -162,6 +163,29 @@ func (p AbsPath) Lstat() (os.FileInfo, error) {
 	return file.Stat()
 }
 
+// Open opens p for reading. It follows symlinks, including procfs magic links.
+// The caller must close the returned file.
+func (p AbsPath) Open() (*os.File, error) {
+	fd, err := p.OpenFD()
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), p.String()), nil
+}
+
+// OpenFD opens p read-only with close-on-exec and follows symlinks.
+// The caller must close the returned descriptor.
+func (p AbsPath) OpenFD() (int, error) {
+	if !filepath.IsAbs(p.String()) {
+		return -1, &os.PathError{Op: "open", Path: p.String(), Err: os.ErrInvalid}
+	}
+	fd, err := unix.Open(p.String(), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, &os.PathError{Op: "open", Path: p.String(), Err: err}
+	}
+	return fd, nil
+}
+
 // ReadFile reads the entire file at p and rejects symlinks in the path.
 func (p AbsPath) ReadFile() ([]byte, error) {
 	fd, err := p.open(unix.O_RDONLY)
@@ -189,9 +213,55 @@ func (p AbsPath) OpenRoot() (*os.Root, error) {
 	return root, nil
 }
 
-// MkdirAll creates the directory and any missing parents without following
-// symlinks and returns the cleaned path.
-func (p AbsPath) MkdirAll(perm os.FileMode) (AbsPath, error) {
+// MoveMount moves the mount tree referenced by mount onto the existing path p.
+// The tree may be detached or already attached. The caller owns the descriptor.
+func (p AbsPath) MoveMount(mount *os.File) error {
+	if !filepath.IsAbs(p.String()) {
+		return &os.PathError{Op: "move_mount", Path: p.String(), Err: os.ErrInvalid}
+	}
+	err := unix.MoveMount(int(mount.Fd()), "", unix.AT_FDCWD, p.String(), unix.MOVE_MOUNT_F_EMPTY_PATH)
+	runtime.KeepAlive(mount)
+	if err != nil {
+		return fmt.Errorf("MoveMount(%s): %w", p, err)
+	}
+	return nil
+}
+
+// CloneMount clones source and attaches the clone at p. The caller owns source,
+// which can refer to an attached path or a detached mount. A read-only bind also
+// sets nosuid, nodev, and noexec on the clone before it becomes visible at p.
+func (p AbsPath) CloneMount(source *os.File, readonly bool) error {
+	fd, err := unix.OpenTree(int(source.Fd()), "", unix.AT_EMPTY_PATH|unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
+	runtime.KeepAlive(source)
+	if err != nil {
+		return fmt.Errorf("OpenTree(bind %q onto %s): %w", source.Name(), p, err)
+	}
+	mount := os.NewFile(uintptr(fd), "bind mount")
+	defer mount.Close()
+	if readonly {
+		attr := unix.MountAttr{
+			Attr_set: unix.MOUNT_ATTR_RDONLY | unix.MOUNT_ATTR_NOSUID | unix.MOUNT_ATTR_NODEV | unix.MOUNT_ATTR_NOEXEC,
+		}
+		if err := unix.MountSetattr(fd, "", unix.AT_EMPTY_PATH, &attr); err != nil {
+			return fmt.Errorf("MountSetattr(read-only %s): %w", source.Name(), err)
+		}
+	}
+	return p.MoveMount(mount)
+}
+
+// Unmount lazily detaches the mount at p and its submounts. Independent bind
+// mounts and detached clones can continue to use the tree.
+func (p AbsPath) Unmount() error {
+	if !filepath.IsAbs(p.String()) {
+		return &os.PathError{Op: "unmount", Path: p.String(), Err: os.ErrInvalid}
+	}
+	if err := unix.Unmount(p.String(), unix.MNT_DETACH); err != nil {
+		return fmt.Errorf("Unmount(%s): %w", p, err)
+	}
+	return nil
+}
+
+func mkdirMode(perm os.FileMode) uint32 {
 	mode := uint32(perm.Perm())
 	if perm&os.ModeSticky != 0 {
 		mode |= unix.S_ISVTX
@@ -202,7 +272,30 @@ func (p AbsPath) MkdirAll(perm os.FileMode) (AbsPath, error) {
 	if perm&os.ModeSetuid != 0 {
 		mode |= unix.S_ISUID
 	}
-	fd, err := p.openOrMkdir(mode)
+	return mode
+}
+
+// Mkdir creates one directory. Its parent must exist and contain no symlinks.
+func (p AbsPath) Mkdir(perm os.FileMode) error {
+	parent, name := filepath.Split(strings.TrimRight(p.String(), "/"))
+	if name == "" && filepath.IsAbs(p.String()) {
+		return &os.PathError{Op: "mkdirat", Path: p.String(), Err: os.ErrExist}
+	}
+	dir, err := AbsPath(parent).open(unix.O_PATH | unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dir)
+	if err := unix.Mkdirat(dir, name, mkdirMode(perm)); err != nil {
+		return &os.PathError{Op: "mkdirat", Path: p.String(), Err: err}
+	}
+	return nil
+}
+
+// MkdirAll creates the directory and any missing parents without following
+// symlinks and returns the cleaned path.
+func (p AbsPath) MkdirAll(perm os.FileMode) (AbsPath, error) {
+	fd, err := p.openOrMkdir(mkdirMode(perm))
 	if err != nil {
 		return "", err
 	}

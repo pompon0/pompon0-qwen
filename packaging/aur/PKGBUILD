@@ -47,7 +47,9 @@ prepare() {
 build() {
   cd "$srcdir/qwen-box"
   _go_environment
-  go build -buildmode=pie -ldflags='-linkmode=external' -o qwen-box .
+  local build_dir="$srcdir/qwen-box-build"
+  mkdir -p "$build_dir"
+  go build -buildmode=pie -ldflags='-linkmode=external' -o "$build_dir/qwen-box" .
 }
 
 check() {
@@ -59,7 +61,7 @@ check() {
 
 package() {
   cd "$srcdir/qwen-box"
-  install -Dm755 qwen-box "$pkgdir/usr/bin/qwen-box"
+  install -Dm755 "$srcdir/qwen-box-build/qwen-box" "$pkgdir/usr/bin/qwen-box"
   install -Dm644 README.md "$pkgdir/usr/share/doc/qwen-box/README.md"
   if [[ -f LICENSE ]]; then
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

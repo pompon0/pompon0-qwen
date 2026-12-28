@@ -1,0 +1,64 @@
+// Package start starts the setup launcher from the public qwen-box command.
+package start
+
+import (
+	"context"
+	"log"
+	"os"
+	"os/exec"
+	"syscall"
+	"time"
+
+	"github.com/pompon0/pompon0-qwen/internal/entrypoint"
+	"github.com/pompon0/pompon0-qwen/internal/process"
+	"github.com/pompon0/pompon0-qwen/launcher"
+	"github.com/pompon0/pompon0-qwen/launcher/request"
+	"github.com/pompon0/pompon0-qwen/utils/ns"
+)
+
+// Run executes the public CLI and returns its exit status.
+func Run(arguments []string) int {
+	if err := process.MarkInheritedFilesCloseOnExec(); err != nil {
+		log.Printf("%v", err)
+		return 1
+	}
+	err := process.RunInterruptible(context.Background(), func(ctx context.Context) error {
+		return run(ctx, arguments)
+	})
+	if err == nil {
+		return 0
+	}
+	code, ok := process.ExitCode(err)
+	if !ok {
+		code = 1
+	}
+	// The launcher already reports errors before it exits.
+	switch err.(type) {
+	case *exec.ExitError, process.SignalError:
+	default:
+		log.Printf("%v", err)
+	}
+	return code
+}
+
+// run forwards the original arguments to the setup launcher and waits for it.
+func run(ctx context.Context, arguments []string) error {
+	user := ns.GetUser()
+	attrs, err := ns.RootAttrs(user, syscall.CLONE_NEWUSER|syscall.CLONE_NEWNS)
+	if err != nil {
+		return err
+	}
+	args := make([]request.Argument, len(arguments))
+	for i, arg := range arguments {
+		args[i] = request.Argument(arg)
+	}
+	_, files, err := launcher.Entrypoint.Run(ctx, request.Launch{User: user, Arguments: args}, nil, func(cmd *exec.Cmd) {
+		cmd.SysProcAttr = attrs
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+		// Leave time for the supervisor to reap crun and run its cleanup command.
+		cmd.WaitDelay = 40 * time.Second
+	})
+	entrypoint.CloseFiles(files)
+	return err
+}

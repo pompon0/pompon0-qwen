@@ -1,4 +1,4 @@
-package main
+package containerinit
 
 import (
 	"context"
@@ -10,9 +10,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// runContainerProcess runs the workload with a private PTY when an inherited
+// RunProcess runs the workload with a private PTY when an inherited
 // stream is a terminal.
-func runContainerProcess(ctx context.Context, workload []string, dryRun bool) (int, error) {
+func RunProcess(ctx context.Context, workload []string, dryRun bool) (int, error) {
 	upstream := terminal.StdTerminal()
 	discovered, err := upstream.Get()
 	if err != nil {

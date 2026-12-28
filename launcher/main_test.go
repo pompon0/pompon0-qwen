@@ -1,23 +1,17 @@
-package main
+package launcher
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
-	"net/netip"
 	"os"
 	"os/exec"
-	"reflect"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 
-	"github.com/pompon0/pompon0-qwen/firewall"
+	"github.com/pompon0/pompon0-qwen/internal/process"
 	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/tools"
-	"github.com/pompon0/pompon0-qwen/utils"
-	"github.com/pompon0/pompon0-qwen/utils/tcp"
 	"golang.org/x/sys/unix"
 )
 
@@ -27,7 +21,7 @@ func TestInheritedTerminalIsCloseOnExec(t *testing.T) {
 		if _, err := unix.IoctlGetTermios(3, unix.TCGETS); err != nil {
 			t.Fatalf("expected a terminal on inherited fd 3: %v", err)
 		}
-		if err := markInheritedFilesCloseOnExec(); err != nil {
+		if err := process.MarkInheritedFilesCloseOnExec(); err != nil {
 			t.Fatal(err)
 		}
 		if err := exec.CommandContext(t.Context(), "/bin/bash", "-ec", `[[ ! -e /proc/$$/fd/3 ]]`).Run(); err != nil {
@@ -55,8 +49,8 @@ func TestInheritedTerminalIsCloseOnExec(t *testing.T) {
 func TestExitCodeExtractsWrappedProcessStatus(t *testing.T) {
 	processErr := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 23").Run()
 	err := errors.Join(processErr, errors.New("cleanup failed"))
-	if code, ok := exitCode(err); !ok || code != 23 {
-		t.Fatalf("exitCode(%v) = %d, %t, want 23, true", err, code, ok)
+	if code, ok := process.ExitCode(err); !ok || code != 23 {
+		t.Fatalf("process.ExitCode(%v) = %d, %t, want 23, true", err, code, ok)
 	}
 }
 
@@ -90,7 +84,7 @@ func TestLauncherParsing(t *testing.T) {
 }
 
 func TestRejectInvalidLauncherArguments(t *testing.T) {
-	for _, args := range [][]string{nil, {""}, {"--dryrun"}, {"--health-check", "work"}, {"work", "extra"}, {"health-check", "work", "extra"}, {"../work"}, {"a/b"}, {internalFlag}, {"qwen", "help"}} {
+	for _, args := range [][]string{nil, {""}, {"--dryrun"}, {"--health-check", "work"}, {"work", "extra"}, {"health-check", "work", "extra"}, {"../work"}, {"a/b"}, {"--internal"}, {"qwen", "help"}} {
 		if _, err := parseArgs(args); err == nil {
 			t.Errorf("accepted %v", args)
 		}
@@ -127,7 +121,7 @@ func TestLauncherHelp(t *testing.T) {
 	if err := printHelp(&output, args.DryRun); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(output.String(), internalFlag) {
+	if strings.Contains(output.String(), "--internal") {
 		t.Fatal("private protocol flags exposed in help")
 	}
 	for _, name := range []string{"qwen-box", "--dryrun", "--help", "--qwen-version", "settings.yaml"} {
@@ -180,109 +174,6 @@ func TestRejectInvalidQwenVersions(t *testing.T) {
 	} {
 		if _, err := parseArgs(arguments); err == nil {
 			t.Errorf("accepted invalid version arguments %v", arguments)
-		}
-	}
-}
-
-func TestQwenSessionConfigRejectsInvalidPaths(t *testing.T) {
-	for _, request := range []qwenSessionConfig{
-		{Canary: "relative-canary", EntryPoint: "bin/qwen"},
-		{Canary: "/host/canary", EntryPoint: "/absolute/qwen"},
-		{Canary: "/host/canary", EntryPoint: "../outside/qwen"},
-	} {
-		if err := request.Verify(); err == nil {
-			t.Errorf("Verify(%+v) accepted an invalid path", request)
-		}
-	}
-}
-
-func TestQwenSessionConfigRequiresSelectedSandbox(t *testing.T) {
-	session := qwenSessionConfig{Canary: "/tmp/host-canary", EntryPoint: "bin/qwen"}
-	if err := session.Verify(); err == nil || !strings.Contains(err.Error(), "requires a selected sandbox") {
-		t.Fatalf("Verify() = %v, want missing sandbox error", err)
-	}
-}
-
-func TestCmdInternalVerify(t *testing.T) {
-	launcher := utils.Some(cmdLauncher{})
-	session := qwenSessionConfig{
-		Canary: "/tmp/host-canary", EntryPoint: "bin/qwen",
-		Selected: &settings.Sandbox{Endpoint: "http://model.test/v1"}, LaunchDevpts: 123,
-	}
-	for _, test := range []struct {
-		name    string
-		request cmdInternal
-		valid   bool
-	}{
-		{"launcher", cmdInternal{Launcher: launcher}, true},
-		{"workload with preflight", cmdInternal{Container: utils.Some(cmdContainer{Session: session})}, true},
-		{"dry run with preflight", cmdInternal{Container: utils.Some(cmdContainer{Session: session, DryRun: true})}, true},
-		{"no payload", cmdInternal{}, false},
-		{"both payloads", cmdInternal{Launcher: launcher, Container: utils.Some(cmdContainer{Session: session})}, false},
-		{"missing session config", cmdInternal{Container: utils.Some(cmdContainer{})}, false},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if err := test.request.Verify(); (err == nil) != test.valid {
-				t.Fatalf("Verify() = %v, want valid=%t", err, test.valid)
-			}
-		})
-	}
-}
-
-func TestContainerConfigurationRoundTrip(t *testing.T) {
-	want := cmdInternal{Container: utils.Some(cmdContainer{
-		DryRun: true,
-		Session: qwenSessionConfig{
-			Canary: "/tmp/host-canary", EntryPoint: "bin/qwen",
-			LaunchDevpts: 123,
-			Selected: &settings.Sandbox{
-				Home: "/home/sandbox", Endpoint: "https://model.test/v1",
-				Model: utils.Some("model-a"), APIKey: utils.Some("test-key"),
-				Network: settings.Network{AllowedPrivate: true, Endpoints: []tcp.HostPort{{Hostname: "model.test", Port: 443}}},
-			},
-			Policy: firewall.Firewall{AllowedPrivate: true, Allowed: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:443")}},
-		},
-	})}
-	input, err := openInternalRequest(want)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer input.Close()
-	var got cmdInternal
-	decoder := json.NewDecoder(input)
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&got); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatal("container request changed after encoding and decoding")
-	}
-}
-
-func TestSandboxSupervisorParsesArguments(t *testing.T) {
-	for _, test := range []struct {
-		args []string
-		want string
-		fail bool
-	}{
-		{args: []string{"--dryrun", "--help"}, want: "Usage: qwen-box [options] --dryrun SANDBOX"},
-		{args: []string{"--unknown-launcher-option"}, want: "unknown flag: --unknown-launcher-option", fail: true},
-		{args: []string{"--unknown-launcher-option\nadditional detail"}, want: "unknown flag: --unknown-launcher-option\nadditional detail", fail: true},
-	} {
-		cmd, input, err := sandboxSupervisor(t.Context(), test.args)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = input.Close() })
-		output, err := cmd.CombinedOutput()
-		if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
-			t.Skipf("cannot create the setup namespaces: %v", err)
-		}
-		if (err != nil) != test.fail || !strings.Contains(string(output), test.want) {
-			t.Errorf("sandbox arguments %q: %v, output %q, want %q", test.args, err, output, test.want)
-		}
-		if test.fail && !strings.HasPrefix(string(output), "origin=launcher ") {
-			t.Errorf("launcher error log must begin with its origin: %s", output)
 		}
 	}
 }

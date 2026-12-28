@@ -11,6 +11,7 @@ import (
 
 	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/firewall"
+	"github.com/pompon0/pompon0-qwen/internal/entrypoint"
 	"github.com/pompon0/pompon0-qwen/sandbox/rootfs"
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
@@ -35,6 +36,17 @@ type Config struct {
 // Run prepares the container, applies the firewall, and reaps the workload before cleanup.
 // It starts cmd as supplied and waits for crun and pasta to clean up.
 func (config *Config) Run(ctx context.Context, cmd []string) error {
+	return config.run(ctx, cmd, (*crun.CrunConfig).Run)
+}
+
+// RunEntrypoint prepares a sandbox and runs the supplied entry point inside it.
+func (config *Config) RunEntrypoint(ctx context.Context, cmd []string, call entrypoint.Call) error {
+	return config.run(ctx, cmd, func(container *crun.CrunConfig, ctx context.Context) error {
+		return container.RunEntrypoint(ctx, call)
+	})
+}
+
+func (config *Config) run(ctx context.Context, cmd []string, run func(*crun.CrunConfig, context.Context) error) error {
 	policy, connected := config.Firewall.Get()
 	params := rootfs.Params{
 		Home:     config.Home,
@@ -73,7 +85,7 @@ func (config *Config) Run(ctx context.Context, cmd []string) error {
 		NetNS:            netns,
 	}
 	if !connected {
-		return container.Run(ctx)
+		return run(container, ctx)
 	}
 	if err := policy.Install(netns); err != nil {
 		return err
@@ -84,7 +96,7 @@ func (config *Config) Run(ctx context.Context, cmd []string) error {
 		if err := pasta.WaitForReady(ctx); err != nil {
 			return err
 		}
-		return container.Run(ctx)
+		return run(container, ctx)
 	})
 }
 

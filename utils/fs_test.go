@@ -121,8 +121,14 @@ func TestAbsPathFileOperationsRejectSymlinkTraversal(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := root.Join("dir")
-	if _, err := dir.MkdirAll(0o700); err != nil {
+	if err := dir.Mkdir(0o700); err != nil {
 		t.Fatal(err)
+	}
+	if err := dir.Mkdir(0o700); !errors.Is(err, os.ErrExist) {
+		t.Errorf("Mkdir(existing directory) = %v, want EEXIST", err)
+	}
+	if err := root.Join("missing/child").Mkdir(0o700); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Mkdir(missing parent) = %v, want ENOENT", err)
 	}
 	if err := os.WriteFile(dir.Join("file").String(), []byte("contents"), 0o600); err != nil {
 		t.Fatal(err)
@@ -134,6 +140,9 @@ func TestAbsPathFileOperationsRejectSymlinkTraversal(t *testing.T) {
 	}
 	if err := os.Symlink("dir/file", fileLink.String()); err != nil {
 		t.Fatal(err)
+	}
+	if err := dirLink.Join("child").Mkdir(0o700); !errors.Is(err, unix.ELOOP) {
+		t.Errorf("Mkdir(symlinked parent) = %v, want ELOOP", err)
 	}
 
 	for _, path := range []AbsPath{fileLink, dirLink.Join("file")} {

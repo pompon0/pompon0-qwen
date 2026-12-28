@@ -1,4 +1,4 @@
-package main
+package containerinit
 
 import (
 	"context"
@@ -11,18 +11,34 @@ import (
 	"syscall"
 
 	"github.com/containerd/containerd/v2/pkg/sys/reaper"
-	"github.com/pompon0/pompon0-qwen/crun"
+	"github.com/pompon0/pompon0-qwen/internal/entrypoint"
+	"github.com/pompon0/pompon0-qwen/internal/process"
+	"github.com/pompon0/pompon0-qwen/launcher/containerinit/config"
 	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 )
 
-// runContainerCommand checks the sandbox before selecting a model and starting Qwen.
-func runContainerCommand(ctx context.Context, request cmdContainer) (int, error) {
+var Entrypoint = entrypoint.Register(container)
+
+// container checks the sandbox before selecting a model and starting Qwen.
+func container(ctx context.Context, request config.Request, _ []*os.File) (entrypoint.Response[struct{}], []*os.File, error) {
+	if err := request.Verify(); err != nil {
+		return entrypoint.Response[struct{}]{}, nil, fmt.Errorf("Verify(container request): %w", err)
+	}
+	status, err := run(ctx, request)
+	return entrypoint.Response[struct{}]{ExitCode: status}, nil, err
+}
+
+func run(ctx context.Context, request config.Request) (int, error) {
+	syscall.Umask(0o077)
+	if os.Getpid() != 1 {
+		return 0, fmt.Errorf("container init requires PID 1")
+	}
 	session := request.Session
-	entryPoint := qwenInstallPath.Join(session.EntryPoint)
+	entryPoint := config.InstallPath.Join(session.EntryPoint)
 	var workload []string
-	if err := runInterruptible(ctx, func(ctx context.Context) error {
+	if err := process.RunInterruptible(ctx, func(ctx context.Context) error {
 		health, err := runHealthCheck(ctx, session)
 		if err != nil {
 			return err
@@ -45,20 +61,7 @@ func runContainerCommand(ctx context.Context, request cmdContainer) (int, error)
 	}); err != nil {
 		return 0, err
 	}
-	return runContainerProcess(ctx, workload, request.DryRun)
-}
-
-// containerInitMount makes the launcher executable available as the container's init.
-func containerInitMount() (crun.Mount, error) {
-	executable, err := os.Executable()
-	if err != nil {
-		return crun.Mount{}, fmt.Errorf("Executable(): %w", err)
-	}
-	launcher, err := utils.ResolveAbsPath(executable)
-	if err != nil {
-		return crun.Mount{}, fmt.Errorf("ResolveAbsPath(launcher): %w", err)
-	}
-	return crun.Mount{Host: utils.Some(launcher)}, nil
+	return RunProcess(ctx, workload, request.DryRun)
 }
 
 // executeWorkload starts the configured command, forwards signals, and reaps children.

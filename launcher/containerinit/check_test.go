@@ -1,4 +1,4 @@
-package main
+package containerinit
 
 import (
 	"errors"
@@ -23,12 +23,12 @@ func TestVerifyCapabilitiesWithRealProc(t *testing.T) {
 	const child = "POMPON_TEST_REAL_PROC_STATUS"
 	switch os.Getenv(child) {
 	case "dropped":
-		if err := verifyCapabilities(); err != nil {
+		if err := VerifyCapabilities(); err != nil {
 			t.Fatal(err)
 		}
 		return
 	case "retained":
-		if err := verifyCapabilities(); err == nil {
+		if err := VerifyCapabilities(); err == nil {
 			t.Fatal("accepted a process with capabilities")
 		}
 		return
@@ -72,8 +72,8 @@ func TestVerifyCapabilitiesWithRealProc(t *testing.T) {
 }
 
 func TestProbeWritableDirectoryCleansUp(t *testing.T) {
-	dir := testTempDir(t)
-	if err := probeWritableDirectory(dir); err != nil {
+	dir := utils.AbsPath(t.TempDir())
+	if err := ProbeWritableDirectory(dir); err != nil {
 		t.Fatal(err)
 	}
 	files, err := os.ReadDir(dir.String())
@@ -99,10 +99,10 @@ func TestProbeEgress(t *testing.T) {
 	}
 	defer listener.Close()
 	reachable := []netip.AddrPort{listener.Addr().(*net.TCPAddr).AddrPort()}
-	if err := probeEgress(t.Context(), nil, reachable); err != nil {
+	if err := ProbeEgress(t.Context(), nil, reachable); err != nil {
 		t.Fatalf("reachable allowed destination: %v", err)
 	}
-	if err := probeEgress(t.Context(), reachable, reachable); err == nil {
+	if err := ProbeEgress(t.Context(), reachable, reachable); err == nil {
 		t.Fatal("accepted a reachable blocked destination")
 	}
 }

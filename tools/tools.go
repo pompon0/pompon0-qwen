@@ -8,11 +8,13 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/pompon0/pompon0-qwen/crun"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/mod/semver"
 	"golang.org/x/sys/unix"
 )
+
+// SeccompProfile is the containers-common profile used for the workload.
+const SeccompProfile utils.AbsPath = "/usr/share/containers/seccomp.json"
 
 // Tools holds verified executable paths. The read-only /usr mount preserves
 // these paths inside the sandbox for Qwen and the isolation probe.
@@ -58,8 +60,8 @@ func Discover(ctx context.Context) (Tools, error) {
 			return Tools{}, fmt.Errorf("verifyVersion(%s): %w", check.name, err)
 		}
 	}
-	if err := unix.Access(crun.SeccompProfile.String(), unix.R_OK); err != nil {
-		return Tools{}, fmt.Errorf("Access(%s): %w", crun.SeccompProfile, err)
+	if err := unix.Access(SeccompProfile.String(), unix.R_OK); err != nil {
+		return Tools{}, fmt.Errorf("Access(%s): %w", SeccompProfile, err)
 	}
 	return t, nil
 }
