@@ -295,6 +295,36 @@ distribution’s containers-common seccomp profile, filtered for the workload’
 architecture and empty capability sets. The launcher sets no resource quotas.
 Remote MCP services have their own scope.
 
+## Experimental merged proc view
+
+`go build ./cmd/procmerge` builds a standalone foreground FUSE prototype.
+It takes a PID-only procfs mount and a bind mount of `/proc/sys/net` as backing
+paths. It presents process IDs, `self`, `thread-self`, and `sys/net` at one
+mountpoint. Each is a link to the corresponding native view, so Linux does the
+process access checks and selects the caller's network sysctls. The FUSE
+mount itself is read-only. Network sysctl writes through a link are subject to
+the permissions on the backing mount and in the caller's network namespace.
+
+Build the binary in the checkout, then try it in a disposable user, mount,
+PID, and network namespace on a system with `/dev/fuse` available.
+
+```bash
+go build -o /tmp/qwen-procmerge ./cmd/procmerge
+unshare --user --map-root-user --mount --pid --fork --net bash
+work=$(mktemp -d)
+mkdir "$work/pids" "$work/net" "$work/merged"
+mount -t proc -o subset=pid proc "$work/pids"
+mount --bind /proc/sys/net "$work/net"
+/tmp/qwen-procmerge --pid-proc "$work/pids" --net-sysctls "$work/net" "$work/merged"
+```
+
+The foreground command unmounts the view on Ctrl+C. Both backing paths must
+remain visible to the processes using the view. The merged root is a FUSE
+filesystem, and applications that require a native procfs root or forbid
+symlink traversal can behave differently. Qwen Box's launcher does not use
+this prototype. After stopping it, unmount the two backing mounts before
+removing the temporary directories.
+
 ## crun options and OCI bundle
 
 [crun command reference](https://github.com/containers/crun/blob/main/crun.1.md) · [OCI runtime configuration](https://github.com/opencontainers/runtime-spec/blob/main/config.md)
