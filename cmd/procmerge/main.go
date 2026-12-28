@@ -57,7 +57,7 @@ func run(ctx context.Context, pidProc, netSysctls, mountpoint string) error {
 		return err
 	}
 
-	view := &procView{pidRoot: pidRoot, netRoot: netRoot, unmounted: make(chan struct{})}
+	view := &procView{pidRoot: pidRoot, unmounted: make(chan struct{})}
 	server, err := fs.Mount(destination.String(), view, &fs.Options{
 		MountOptions: fuse.MountOptions{
 			Name:        "procmerge",
@@ -68,9 +68,16 @@ func run(ctx context.Context, pidProc, netSysctls, mountpoint string) error {
 	if err != nil {
 		return fmt.Errorf("Mount(%s): %w", destination, err)
 	}
+	netTarget := destination.Join("sys/net")
+	if err := unix.Mount(netRoot.String(), netTarget.String(), "", unix.MS_BIND, ""); err != nil {
+		return errors.Join(fmt.Errorf("Mount(%s): %w", netTarget, err), server.Unmount())
+	}
 	slog.Info("mounted proc view", "path", destination.String())
 	if _, _, err := utils.RecvOrClosed(ctx, view.unmounted); err == nil {
 		return nil
+	}
+	if err := unix.Unmount(netTarget.String(), unix.MNT_DETACH); err != nil {
+		return fmt.Errorf("Unmount(%s): %w", netTarget, err)
 	}
 	if err := server.Unmount(); err != nil {
 		return fmt.Errorf("Unmount(%s): %w", destination, err)
@@ -94,8 +101,12 @@ func verifyMounts(pidRoot, netRoot, destination utils.AbsPath) error {
 	if _, err := pidRoot.Join("sys").Lstat(); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s must be a PID-only procfs mount", pidRoot)
 	}
-	if info, err := pidRoot.Join("self").Lstat(); err != nil || info.Mode()&os.ModeSymlink == 0 {
-		return fmt.Errorf("%s must be the root of a procfs mount with a self link", pidRoot)
+	pid, err := os.Readlink(pidRoot.Join("self").String())
+	if err != nil {
+		return fmt.Errorf("Readlink(pid-proc self): %w", err)
+	}
+	if pid != fmt.Sprint(os.Getpid()) {
+		return fmt.Errorf("PID procfs %s must show the FUSE server's PID namespace", pidRoot)
 	}
 	if info, err := netRoot.Join("ipv4/ping_group_range").Lstat(); err != nil || !info.Mode().IsRegular() {
 		return fmt.Errorf("%s must provide the network sysctl tree", netRoot)
