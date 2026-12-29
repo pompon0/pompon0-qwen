@@ -19,15 +19,17 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 )
 
-var Entrypoint = entrypoint.Register(container)
+type container struct{}
 
-// container checks the sandbox before selecting a model and starting Qwen.
-func container(ctx context.Context, request config.Request, _ []*os.File) (entrypoint.Response[struct{}], []*os.File, error) {
+var Entrypoint = entrypoint.Register(container{})
+
+// Handle checks the sandbox before selecting a model and starting Qwen.
+func (container) Handle(ctx context.Context, request config.Request, _ []*os.File) (config.Response, []*os.File, error) {
 	if err := request.Verify(); err != nil {
-		return entrypoint.Response[struct{}]{}, nil, fmt.Errorf("Verify(container request): %w", err)
+		return config.Response{}, nil, fmt.Errorf("Verify(container request): %w", err)
 	}
 	status, err := run(ctx, request)
-	return entrypoint.Response[struct{}]{ExitCode: status}, nil, err
+	return config.Response{ExitCode: status}, nil, err
 }
 
 func run(ctx context.Context, request config.Request) (int, error) {

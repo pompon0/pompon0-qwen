@@ -299,7 +299,7 @@ if (process.argv[2] === "--version") {
   console.log("test Qwen version");
 } else {
   if (process.ppid !== 1) throw new Error("Qwen workload must be a child of container init");
-  if (process.env.QWEN_BOX_MODE !== undefined) throw new Error("entry-point selector leaked to the workload");
+  if (process.env.QWEN_BOX_SOCKET_FD !== undefined) throw new Error("entry-point socket variable leaked to the workload");
   const fs = require("node:fs");
   try {
     fs.readlinkSync("/proc/1/fd/3");
@@ -309,6 +309,7 @@ if (process.argv[2] === "--version") {
   }
   const args = process.argv.slice(2);
   fs.writeFileSync("workload-args", JSON.stringify(args));
+  process.exitCode = Number(process.env.QWEN_TEST_EXIT_CODE || "0");
 }
 `))}
 	request.Session.Canary = canary
@@ -323,12 +324,14 @@ if (process.argv[2] === "--version") {
 	return request
 }
 
-func runContainerInit(ctx context.Context, config *crun.CrunConfig, request initconfig.Request) error {
-	_, files, err := containerinit.Entrypoint(ctx, request, nil, func(ctx context.Context, call entrypoint.Call) error {
+func runContainerInit(ctx context.Context, config *crun.CrunConfig, request initconfig.Request) (initconfig.Response, error) {
+	response, files, err := containerinit.Entrypoint.Launch(ctx, request, nil, func(ctx context.Context, call entrypoint.Call) error {
 		return config.RunEntrypoint(ctx, call)
 	})
-	entrypoint.CloseFiles(files)
-	return err
+	for _, file := range files {
+		file.Close()
+	}
+	return response, err
 }
 
 func TestContainerPreflight(t *testing.T) {
@@ -343,8 +346,10 @@ func TestContainerPreflight(t *testing.T) {
 		terminal    bool
 		wantArg     string
 		wantFailure bool
+		exitCode    int
 	}{
 		{name: "select-first", wantArg: "--model=model-z"},
+		{name: "workload-exit-status", wantArg: "--model=model-z", exitCode: 23},
 		{name: "keep-configured", model: utils.Some("model-a"), wantArg: "--model=model-a"},
 		{name: "dry-run", dryRun: true},
 		{name: "dry-run-with-terminal", dryRun: true, terminal: true},
@@ -354,6 +359,8 @@ func TestContainerPreflight(t *testing.T) {
 			config := *config
 			config.Mounts = maps.Clone(config.Mounts)
 			config.Files = slices.Clone(config.Files)
+			config.Environment = maps.Clone(config.Environment)
+			config.Environment["QWEN_TEST_EXIT_CODE"] = strconv.Itoa(test.exitCode)
 			workspace := testTempDir(t)
 			config.Mounts["/workspace"] = crun.Mount{Host: utils.Some(workspace), Writable: true}
 			request := testContainerInit(t, &config, initconfig.Request{
@@ -365,8 +372,12 @@ func TestContainerPreflight(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			if err := runContainerInit(ctx, &config, request); (err != nil) != test.wantFailure {
+			response, err := runContainerInit(ctx, &config, request)
+			if (err != nil) != test.wantFailure {
 				t.Fatalf("run container = %v, want failure = %t", err, test.wantFailure)
+			}
+			if err == nil && response.ExitCode != test.exitCode {
+				t.Fatalf("workload exit code = %d, want %d", response.ExitCode, test.exitCode)
 			}
 			data, err := workspace.Join("workload-args").ReadFile()
 			if test.wantArg == "" {
@@ -444,7 +455,7 @@ func TestCrunInitErrorReportsContainerOrigin(t *testing.T) {
 	request := testContainerInit(t, config, initconfig.Request{Session: initconfig.Session{
 		Selected: &settings.Sandbox{Model: utils.Some("missing-model")},
 	}})
-	if err := runContainerInit(t.Context(), config, request); err == nil {
+	if _, err := runContainerInit(t.Context(), config, request); err == nil {
 		t.Fatal("container accepted a missing model")
 	}
 	output, err := os.ReadFile(stderr.Name())

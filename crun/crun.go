@@ -24,6 +24,8 @@ import (
 	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
+	"github.com/pompon0/pompon0-qwen/utils/scope"
+	"github.com/pompon0/pompon0-qwen/utils/unixconn"
 )
 
 const (
@@ -54,14 +56,7 @@ type CrunConfig struct {
 	Files            []*os.File // Caller-owned files indexed by container descriptor.
 }
 
-// Run starts the workload in the configured network namespace and waits for cleanup.
-// crun requires effective UID 0 in the launcher-created setup user namespace.
-func (config *CrunConfig) Run(ctx context.Context) error {
-	return config.runWithInternalFiles(ctx, nil)
-}
-
-// RunEntrypoint preserves the registry's startup socket on FD 3. Caller-supplied
-// descriptors still go through the normal stream checks.
+// RunEntrypoint preserves the startup listener as FD 3 and forwards shutdown.
 func (config *CrunConfig) RunEntrypoint(ctx context.Context, call entrypoint.Call) error {
 	invocationConfig := *config
 	invocationConfig.Environment = make(map[string]string, len(config.Environment)+1)
@@ -70,7 +65,13 @@ func (config *CrunConfig) RunEntrypoint(ctx context.Context, call entrypoint.Cal
 	return invocationConfig.runWithInternalFiles(ctx, call.Files())
 }
 
-func (config *CrunConfig) runWithInternalFiles(ctx context.Context, internalFiles []*os.File) error {
+// Run starts the workload in the configured network namespace and waits for cleanup.
+// crun requires effective UID 0 in the launcher-created setup user namespace.
+func (config *CrunConfig) Run(ctx context.Context) error {
+	return config.runWithInternalFiles(ctx, nil)
+}
+
+func (config *CrunConfig) runWithInternalFiles(ctx context.Context, invocationFiles []*os.File) error {
 	if uid := os.Geteuid(); uid != 0 {
 		return fmt.Errorf("CrunConfig.Run requires effective UID 0 in the setup user namespace, got %d", uid)
 	}
@@ -91,11 +92,11 @@ func (config *CrunConfig) runWithInternalFiles(ctx context.Context, internalFile
 		}
 		hasTerminal = true
 	}
-	if len(internalFiles) != 0 {
+	if len(invocationFiles) != 0 {
 		if len(preserved) != 0 {
 			return errors.New("pass entry point files through its invocation socket")
 		}
-		preserved = internalFiles
+		preserved = invocationFiles
 	}
 	if standardCount < len(streams) {
 		null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
@@ -110,8 +111,19 @@ func (config *CrunConfig) runWithInternalFiles(ctx context.Context, internalFile
 	if !hasTerminal {
 		return config.run(ctx, streams, preserved)
 	}
-	return streams.WithRelay(ctx, terminal.TransportMode, func(ctx context.Context, relayed terminal.Terminal) error {
-		return config.run(ctx, relayed, preserved)
+	// Keep the PTY open while crun handles SIGTERM. Closing it during
+	// command cancellation can send SIGHUP to the container first.
+	return streams.WithRelay(context.WithoutCancel(ctx), terminal.TransportMode, func(relayCtx context.Context, relayed terminal.Terminal) error {
+		return scope.Run(relayCtx, func(relayCtx context.Context, s scope.Scope) error {
+			commandCtx, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			s.SpawnBg(func() error {
+				<-relayCtx.Done()
+				cancel(context.Cause(relayCtx))
+				return nil
+			})
+			return config.run(commandCtx, relayed, preserved)
+		})
 	})
 }
 
@@ -150,7 +162,7 @@ func (config *CrunConfig) run(ctx context.Context, standard terminal.Terminal, p
 			}
 		}()
 		processErr := process.Wait()
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && context.Cause(ctx) != unixconn.ErrChildShutdown {
 			return ctx.Err()
 		}
 		return processErr
@@ -184,7 +196,7 @@ func (config *CrunConfig) start(ctx context.Context, directory, stateDir utils.A
 
 	runArgs := []string{"run", "--bundle", directory.String()}
 	if len(preserved) != 0 {
-		// Pass configuration separately from the workload's streams and terminal.
+		// Pass explicitly supplied descriptors above the workload's standard streams.
 		runArgs = append(runArgs, "--preserve-fds", strconv.Itoa(len(preserved)))
 	}
 	process := config.command(ctx, stateDir, append(runArgs, crunContainerID)...)

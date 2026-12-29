@@ -29,46 +29,47 @@ import (
 )
 
 // run prepares a sandbox from inside the setup namespaces.
-func run(ctx context.Context, launch request.Launch) error {
+func run(ctx context.Context, launch request.Launch) (initconfig.Response, error) {
+	var empty initconfig.Response
 	user := launch.User
 	args, err := parseArgs(mapSlice(launch.Arguments, func(arg request.Argument) string { return string(arg) }))
 	if err != nil {
-		return err
+		return empty, err
 	}
 	if args.Help {
-		return printHelp(os.Stdout, args.DryRun)
+		return empty, printHelp(os.Stdout, args.DryRun)
 	}
 	if user.UID == 0 {
-		return errors.New("run as your ordinary host user, without sudo")
+		return empty, errors.New("run as your ordinary host user, without sudo")
 	}
 	username, err := user.LookupUsername()
 	if err != nil {
-		return fmt.Errorf("LookupUsername(): %w", err)
+		return empty, fmt.Errorf("LookupUsername(): %w", err)
 	}
 	hostConfig, err := host.DiscoverConfig(ctx)
 	if err != nil {
-		return err
+		return empty, err
 	}
 	settingsPath, err := utils.ResolveAbsPath(settings.DefaultPath)
 	if err != nil {
-		return fmt.Errorf("ResolveAbsPath(%s): %w", settings.DefaultPath, err)
+		return empty, fmt.Errorf("ResolveAbsPath(%s): %w", settings.DefaultPath, err)
 	}
 	data, err := settingsPath.ReadFile()
 	if err != nil {
-		return fmt.Errorf("ReadFile(%s): %w", settingsPath, err)
+		return empty, fmt.Errorf("ReadFile(%s): %w", settingsPath, err)
 	}
 	configured, err := settings.Parse(data)
 	if err != nil {
-		return fmt.Errorf("Parse(%s): %w", settingsPath, err)
+		return empty, fmt.Errorf("Parse(%s): %w", settingsPath, err)
 	}
 	selected, ok := configured[args.Sandbox]
 	if !ok {
-		return fmt.Errorf("sandbox %q is not configured in %s", args.Sandbox, settingsPath)
+		return empty, fmt.Errorf("sandbox %q is not configured in %s", args.Sandbox, settingsPath)
 	}
 	network := selected.Network
 	allowed, hosts, err := resolveEndpoints(ctx, network.Endpoints)
 	if err != nil {
-		return err
+		return empty, err
 	}
 	log.Printf("preparing Qwen Code %s for sandbox %q", args.Version.String(), args.Sandbox)
 	installation, err := hostConfig.Tools().InstallNPMPackage(ctx, tools.NPMPackage{
@@ -77,7 +78,7 @@ func run(ctx context.Context, launch request.Launch) error {
 		Version: args.Version,
 	})
 	if err != nil {
-		return err
+		return empty, err
 	}
 	policy := firewall.Firewall{
 		AllowedPublic:  network.AllowedPublic,
@@ -91,20 +92,20 @@ func run(ctx context.Context, launch request.Launch) error {
 	streams := terminal.StdTerminal()
 	directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
 	if err != nil {
-		return fmt.Errorf("MkdirTemp(health check): %w", err)
+		return empty, fmt.Errorf("MkdirTemp(health check): %w", err)
 	}
 	defer os.RemoveAll(directory)
 	runDir, err := utils.ResolveAbsPath(directory)
 	if err != nil {
-		return fmt.Errorf("ResolveAbsPath(health check directory): %w", err)
+		return empty, fmt.Errorf("ResolveAbsPath(health check directory): %w", err)
 	}
 	canary, err := writeHostCanary(runDir)
 	if err != nil {
-		return err
+		return empty, err
 	}
 	launchDevpts, err := terminal.ReadDevPtsFilesystemID()
 	if err != nil {
-		return fmt.Errorf("ReadDevPtsFilesystemID(launcher): %w", err)
+		return empty, fmt.Errorf("ReadDevPtsFilesystemID(launcher): %w", err)
 	}
 	initRequest := initconfig.Request{
 		DryRun: args.DryRun,
@@ -118,14 +119,14 @@ func run(ctx context.Context, launch request.Launch) error {
 	}
 	executable, err := launcherMount()
 	if err != nil {
-		return err
+		return empty, err
 	}
 	mounts, err := workspaceMounts(hostConfig, selected.Home, map[utils.AbsPath]crun.Mount{
 		initconfig.InstallPath: {Host: utils.Some(installation.Directory)},
 		sandboxLauncherPath:    executable,
 	})
 	if err != nil {
-		return err
+		return empty, err
 	}
 	config := &sandbox.Config{
 		Home:             hostConfig.Home(),
@@ -139,11 +140,13 @@ func run(ctx context.Context, launch request.Launch) error {
 	}
 	log.Printf("starting sandbox %q", args.Sandbox)
 	config.Files = []*os.File{streams[0], streams[1], streams[2]}
-	_, files, err := containerinit.Entrypoint(ctx, initRequest, nil, func(ctx context.Context, call entrypoint.Call) error {
+	response, files, err := containerinit.Entrypoint.Launch(ctx, initRequest, nil, func(ctx context.Context, call entrypoint.Call) error {
 		return config.RunEntrypoint(ctx, []string{sandboxLauncherPath.String()}, call)
 	})
-	entrypoint.CloseFiles(files)
-	return err
+	for _, file := range files {
+		file.Close()
+	}
+	return response, err
 }
 
 func mapSlice[S, T any](s []S, f func(S) T) []T {

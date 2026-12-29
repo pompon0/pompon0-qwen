@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 
@@ -12,7 +13,7 @@ import (
 
 func main() {
 	log.SetPrefix("origin=host ")
-	if status, handled := entrypoint.Run(); handled {
+	if status, handled := entrypoint.Run(context.Background()); handled {
 		os.Exit(status)
 	}
 	os.Exit(start.Run(os.Args[1:]))

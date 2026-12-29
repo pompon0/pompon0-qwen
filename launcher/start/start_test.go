@@ -1,6 +1,7 @@
 package start
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
@@ -15,7 +16,7 @@ import (
 const launcherFixtureEnv = "QWEN_TEST_START_LAUNCHER"
 
 func TestMain(m *testing.M) {
-	if status, handled := entrypoint.Run(); handled {
+	if status, handled := entrypoint.Run(context.Background()); handled {
 		os.Exit(status)
 	}
 	os.Exit(m.Run())

@@ -52,6 +52,11 @@ type Request struct {
 	DryRun  bool
 }
 
+// Response reports the Qwen workload's exit status.
+type Response struct {
+	ExitCode int
+}
+
 // Verify checks the container request before dispatch.
 func (r Request) Verify() error { return r.Session.Verify() }
 

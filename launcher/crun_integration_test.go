@@ -31,7 +31,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if status, handled := entrypoint.Run(); handled {
+	if status, handled := entrypoint.Run(context.Background()); handled {
 		os.Exit(status)
 	}
 	// Re-exec this test binary for fixture workloads that exercise PID 1.

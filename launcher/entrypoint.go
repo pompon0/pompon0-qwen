@@ -8,17 +8,24 @@ import (
 
 	"github.com/pompon0/pompon0-qwen/internal/entrypoint"
 	"github.com/pompon0/pompon0-qwen/internal/process"
+	initconfig "github.com/pompon0/pompon0-qwen/launcher/containerinit/config"
 	"github.com/pompon0/pompon0-qwen/launcher/request"
 )
 
-var Entrypoint = entrypoint.Register(launcher)
+type launcher struct{}
 
-func launcher(ctx context.Context, launch request.Launch, _ []*os.File) (entrypoint.Response[struct{}], []*os.File, error) {
+var Entrypoint = entrypoint.Register(launcher{})
+
+func (launcher) Handle(ctx context.Context, launch request.Launch, _ []*os.File) (initconfig.Response, []*os.File, error) {
+	var response initconfig.Response
 	if err := launch.Verify(); err != nil {
-		return entrypoint.Response[struct{}]{}, nil, fmt.Errorf("Verify(launcher request): %w", err)
+		return response, nil, fmt.Errorf("Verify(launcher request): %w", err)
 	}
 	syscall.Umask(0o077)
-	return entrypoint.Response[struct{}]{}, nil, process.RunInterruptible(ctx, func(ctx context.Context) error {
-		return run(ctx, launch)
+	err := process.RunInterruptible(ctx, func(ctx context.Context) error {
+		var err error
+		response, err = run(ctx, launch)
+		return err
 	})
+	return response, nil, err
 }

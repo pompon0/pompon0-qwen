@@ -54,8 +54,8 @@ func ExitCode(err error) (int, bool) {
 // is already at its target number, the child clears close-on-exec on it directly.
 // The parent's descriptor table stays untouched.
 //
-// The launcher uses the first ExtraFiles slot for the internal request. The
-// receiving process marks FD 3 again at startup, then reads and closes it.
+// Internal requests use an inherited abstract Unix socket. The receiving
+// process marks it close-on-exec before serving requests.
 func MarkInheritedFilesCloseOnExec() error {
 	if err := unix.CloseRange(3, ^uint(0), unix.CLOSE_RANGE_CLOEXEC); err != nil {
 		return fmt.Errorf("CloseRange(inherited descriptors, CLOEXEC): %w", err)

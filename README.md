@@ -219,7 +219,9 @@ creates private user, mount, PID, IPC, UTS, and cgroup namespaces and inherits t
 network namespace prepared by the launcher. It mounts the cgroup hierarchy read-only
 with the inherited cgroup as its root. crun runs qwen-box in container-init
 mode as PID 1. Init starts the workload, forwards signals, and uses containerd’s
-Go reaper package to reap orphaned children and collect the workload’s exit status. The workload starts with empty capability
+Go reaper package to reap orphaned children and collect the workload’s exit
+status. Init sends that status in its reply, and the host command uses it as
+its own exit status. The workload starts with empty capability
 sets and `noNewPrivileges` enabled. It can create a child user namespace with
 its own network namespace and map its UID and GID there.
 
@@ -255,7 +257,7 @@ native procfs for the child, applies the proc masks, and covers the original
 `/proc/sys` with an empty read-only mount. A short-lived worker in a new user
 and mount namespace clones the tree with the masks locked in place.
 The launcher passes the staging path in the worker's JSON request and
-receives the mount descriptor over the same socket on FD 3.
+receives the mount descriptor over the same Unix socket connection.
 
 The outermost launcher prepares a sysctl tree with `/proc/sys/net` and read-only
 `/proc/sys/kernel/cap_last_cap`. Each nested launcher reuses its container's
@@ -265,16 +267,21 @@ and starts container init as PID 1. This keeps procfs magic links working at
 their usual paths.
 
 The public command sends its UID, GID, and original arguments to the setup
-launcher in a JSON request on FD 3. The launcher starts in a child user
+launcher in a JSON request. The launcher starts in a child user
 namespace, parses the arguments, resolves endpoints, and prepares Qwen and the
 root filesystem while using the host network. It passes the selected sandbox
-configuration and resolved firewall policy to container init on FD 3. Init
+configuration and resolved firewall policy to container init. Init
 runs the checks and builds the Qwen command, with standard input and the
-terminal available to the workload. Each internal process starts with
-`QWEN_BOX_MODE` set to the Go import path of the package that owns its entry
-point. Dispatch clears the variable before calling the handler. Each call
-uses one inherited Unix socket on FD 3. Both the request and reply carry a
-JSON descriptor followed by any associated file descriptors via `SCM_RIGHTS`.
+terminal available to the workload. The parent passes an abstract Unix socket
+to the child, normally on FD 3. It sets `QWEN_BOX_SOCKET_FD` to the socket
+descriptor. The parent starts listening before launch, so connections can queue
+while the child starts. The child clears the variable and handles concurrent
+requests. When the parent finishes, it cancels the command's
+context, which sends SIGTERM. Each request names the handler by its Go package
+import path and type name.
+Both the request and reply send a one-byte marker with any associated file
+descriptors via `SCM_RIGHTS`, followed by a JSON value on the Unix stream.
+The procfs broker uses the same protocol over its named socket.
 Files the launcher creates are owned by the caller on the host. It holds an
 open descriptor for the sandbox network namespace and
 keeps the thread that created it alive until the supervisor exits so pasta can
@@ -408,8 +415,8 @@ status flags and file offset where applicable. crun’s launcher validates every
 descriptor it passes, including explicitly preserved FDs above stderr.
 Terminals are restricted to standard I/O. Other descriptor types, including
 sockets and PTY masters, are rejected pending security review. Qwen Box marks
-inherited FDs above stderr close-on-exec at startup and explicitly passes the
-internal configuration on FD 3. Init closes that FD after reading it. Preflight
+inherited FDs above stderr close-on-exec at startup. Init receives its
+configuration over the connection it accepts from the inherited listener. Preflight
 checks that the container’s `/dev/pts` has a different filesystem device ID
 from the host’s and that no terminal appears above stderr.
 

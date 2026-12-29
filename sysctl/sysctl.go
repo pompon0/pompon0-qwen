@@ -27,7 +27,7 @@ type Proc struct {
 // descendants. Nested launchers request their tree through the inherited socket
 // and reuse the sysctl view already mounted in their container.
 func WithProc(ctx context.Context, run func(context.Context, Proc) error) (err error) {
-	inherited, err := hasBroker()
+	inherited, err := hasBroker(socketPath)
 	if err != nil {
 		return err
 	}

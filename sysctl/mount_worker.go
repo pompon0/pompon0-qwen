@@ -16,6 +16,8 @@ type mountTreeRequest struct {
 	Path utils.AbsPath
 }
 
+type mountTreeResp struct{}
+
 func (request mountTreeRequest) Verify() error {
 	if !filepath.IsAbs(request.Path.String()) || strings.ContainsRune(request.Path.String(), 0) {
 		return fmt.Errorf("mount tree path %q must be an absolute path without NUL bytes", request.Path)
@@ -23,16 +25,18 @@ func (request mountTreeRequest) Verify() error {
 	return nil
 }
 
-var mountTreeEntrypoint = entrypoint.Register(launcher)
+type launcher struct{}
 
-// launcher clones the inherited mount tree and returns it to the procfs broker.
-func launcher(_ context.Context, request mountTreeRequest, _ []*os.File) (entrypoint.Response[struct{}], []*os.File, error) {
+var mountTreeEntrypoint = entrypoint.Register(launcher{})
+
+// Handle clones the inherited mount tree and returns it to the procfs broker.
+func (launcher) Handle(_ context.Context, request mountTreeRequest, _ []*os.File) (mountTreeResp, []*os.File, error) {
 	if err := request.Verify(); err != nil {
-		return entrypoint.Response[struct{}]{}, nil, fmt.Errorf("Verify(mount tree request): %w", err)
+		return mountTreeResp{}, nil, fmt.Errorf("Verify(mount tree request): %w", err)
 	}
 	fd, err := unix.OpenTree(unix.AT_FDCWD, request.Path.String(), unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC|unix.AT_RECURSIVE)
 	if err != nil {
-		return entrypoint.Response[struct{}]{}, nil, fmt.Errorf("OpenTree(%s): %w", request.Path, err)
+		return mountTreeResp{}, nil, fmt.Errorf("OpenTree(%s): %w", request.Path, err)
 	}
-	return entrypoint.Response[struct{}]{}, []*os.File{os.NewFile(uintptr(fd), "procfs mount")}, nil
+	return mountTreeResp{}, []*os.File{os.NewFile(uintptr(fd), "procfs mount")}, nil
 }
