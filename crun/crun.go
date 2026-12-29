@@ -25,7 +25,6 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
-	"github.com/pompon0/pompon0-qwen/utils/unixconn"
 )
 
 const (
@@ -162,7 +161,7 @@ func (config *CrunConfig) run(ctx context.Context, standard terminal.Terminal, p
 			}
 		}()
 		processErr := process.Wait()
-		if ctx.Err() != nil && context.Cause(ctx) != unixconn.ErrChildShutdown {
+		if ctx.Err() != nil && context.Cause(ctx) != entrypoint.ErrChildShutdown {
 			return ctx.Err()
 		}
 		return processErr

@@ -39,26 +39,27 @@ func hasBroker(path utils.AbsPath) (bool, error) {
 
 // withBroker serves requests from descendants for the lifetime of the outer container.
 func withBroker(ctx context.Context, path utils.AbsPath, run func(context.Context) error) error {
-	listener, err := unixconn.Listen(path)
-	if err != nil {
-		return err
-	}
-	return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
-		s.SpawnBg(func() error { return unixconn.RunServer(ctx, listener, handleProc) })
-		return run(ctx)
+	return unixconn.WithServer(utils.Some(path), func(server *unixconn.Server[procAPI]) error {
+		return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
+			s.SpawnBg(func() error { return server.Run(ctx, procMethod.Handler(handleProc)) })
+			return run(ctx)
+		})
 	})
 }
 
+type procAPI struct{}
 type procReq struct{}
 type procResp struct{}
 
+var procMethod = unixconn.Register[procAPI, procReq, procResp]("mount")
+
 // handleProc authorizes a request for one child PID namespace and returns its
 // locked procfs tree.
-func handleProc(ctx context.Context, request unixconn.Request[procReq]) (procResp, []*os.File, error) {
-	if len(request.Files) != 1 {
-		return procResp{}, nil, fmt.Errorf("procfs broker requires one PID namespace descriptor, got %d", len(request.Files))
+func handleProc(ctx context.Context, peer unixconn.Peer, _ procReq, files []*os.File) (procResp, []*os.File, error) {
+	if len(files) != 1 {
+		return procResp{}, nil, fmt.Errorf("procfs broker requires one PID namespace descriptor, got %d", len(files))
 	}
-	pidNS, err := verifyProcPeer(request.Peer, int(request.Files[0].Fd()))
+	pidNS, err := verifyProcPeer(peer, int(files[0].Fd()))
 	if err != nil {
 		return procResp{}, nil, err
 	}
@@ -79,7 +80,7 @@ func requestProc(ctx context.Context, pidNS pidFD) (*os.File, error) {
 		}
 		file := os.NewFile(uintptr(fd), "child PID namespace")
 		defer file.Close()
-		_, files, err := unixconn.PathAddr(socketPath).Call[procReq, procResp](ctx, procReq{}, []*os.File{file})
+		_, files, err := procMethod.Call(ctx, unixconn.PathAddr[procAPI](socketPath), procReq{}, []*os.File{file})
 		if err != nil {
 			return nil, fmt.Errorf("Call(procfs broker): %w", err)
 		}
@@ -146,7 +147,7 @@ func procMount(files []*os.File) (*os.File, error) {
 
 // lockProcFS starts the mount worker in a new user and mount namespace so the
 // kernel locks the inherited masks. The worker returns a detached clone over a
-// private socket pair, and the caller owns the returned descriptor.
+// private Unix socket, and the caller owns the returned descriptor.
 func lockProcFS(ctx context.Context, path utils.AbsPath) (*os.File, error) {
 	var output bytes.Buffer
 	_, files, err := mountTreeEntrypoint.Run(ctx, mountTreeRequest{Path: path}, nil, func(cmd *exec.Cmd) {

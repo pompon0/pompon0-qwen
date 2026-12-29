@@ -10,7 +10,7 @@ package entrypoint
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -22,6 +22,8 @@ import (
 	"syscall"
 
 	"github.com/pompon0/pompon0-qwen/internal/process"
+	"github.com/pompon0/pompon0-qwen/utils"
+	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"github.com/pompon0/pompon0-qwen/utils/unixconn"
 )
 
@@ -33,23 +35,23 @@ const (
 // Name is the handler type's package import path and name.
 type Name string
 
-type invocation[T any] struct {
-	Name    Name
-	Request T
-}
-
 type invocationReply[R any] struct {
 	Response R
 	Error    string
 	ExitCode int
 }
 
-type registration struct {
-	origin string
-	handle func(context.Context, json.RawMessage, []*os.File) (json.RawMessage, []*os.File, error)
-}
+type api struct{}
 
-var registry = map[Name]registration{}
+// Addr identifies the entrypoint server in a running child.
+type Addr = unixconn.ServerAddr[api]
+
+var handlers []unixconn.MethodHandler[api]
+var setOrigin sync.Once
+
+// ErrChildShutdown is the runner's cancellation cause after the caller
+// finishes making requests.
+var ErrChildShutdown = errors.New("entry point requests finished")
 
 // HandlerError reports an error already logged by the child.
 type HandlerError struct {
@@ -71,7 +73,9 @@ type Handler[T, R any] interface {
 type Runner = func(context.Context, Call) error
 
 // Entrypoint identifies a typed handler in a child process.
-type Entrypoint[T, R any] struct{ name Name }
+type Entrypoint[T, R any] struct {
+	method unixconn.Method[api, T, invocationReply[R]]
+}
 
 func closeFiles(files []*os.File) {
 	for _, file := range files {
@@ -81,17 +85,40 @@ func closeFiles(files []*os.File) {
 
 // WithChild starts a child that can handle concurrent calls to registered
 // entrypoints. When task returns, it shuts down the listener and waits for the child.
-func WithChild(ctx context.Context, run Runner, task func(context.Context, unixconn.Addr) error) error {
-	return unixconn.WithChild(ctx, func(ctx context.Context, listener *os.File) error {
-		return run(ctx, Call{listener: listener})
-	}, task)
+func WithChild(ctx context.Context, run Runner, task func(context.Context, Addr) error) error {
+	return unixconn.WithServer(utils.None[utils.AbsPath](), func(server *unixconn.Server[api]) error {
+		listener, err := server.File()
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+
+		var runErr error
+		taskErr := scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
+			runCtx, stopRun := context.WithCancelCause(ctx)
+			defer stopRun(ErrChildShutdown)
+			s.SpawnBg(func() error {
+				defer s.Cancel(nil)
+				runErr = run(runCtx, Call{listener: listener})
+				if runErr == context.Canceled && context.Cause(runCtx) == ErrChildShutdown {
+					runErr = nil
+				}
+				return nil
+			})
+			return task(ctx, server.Addr())
+		})
+		if runErr != nil {
+			return runErr
+		}
+		return taskErr
+	})
 }
 
 // Call exchanges one request and reply with a running child. The caller
 // retains its input files and takes ownership of the returned files.
-func (entry Entrypoint[T, R]) Call(ctx context.Context, addr unixconn.Addr, request T, files []*os.File) (R, []*os.File, error) {
+func (entry Entrypoint[T, R]) Call(ctx context.Context, addr Addr, request T, files []*os.File) (R, []*os.File, error) {
 	var zero R
-	reply, output, err := addr.Call[invocation[T], invocationReply[R]](ctx, invocation[T]{Name: entry.name, Request: request}, files)
+	reply, output, err := entry.method.Call(ctx, addr, request, files)
 	if err != nil {
 		return zero, nil, err
 	}
@@ -107,7 +134,7 @@ func (entry Entrypoint[T, R]) Call(ctx context.Context, addr unixconn.Addr, requ
 func (entry Entrypoint[T, R]) Launch(ctx context.Context, request T, files []*os.File, run Runner) (R, []*os.File, error) {
 	var response R
 	var output []*os.File
-	err := WithChild(ctx, run, func(ctx context.Context, addr unixconn.Addr) error {
+	err := WithChild(ctx, run, func(ctx context.Context, addr Addr) error {
 		var err error
 		response, output, err = entry.Call(ctx, addr, request, files)
 		return err
@@ -147,25 +174,22 @@ func Register[T, R any, H Handler[T, R]](handler H) Entrypoint[T, R] {
 		panic(fmt.Errorf("entry point handler %v must be a named concrete type", handlerType))
 	}
 	name := Name(handlerType.PkgPath() + ":" + handlerType.Name())
-	if _, exists := registry[name]; exists {
-		panic(fmt.Errorf("duplicate entry point %q", name))
-	}
-	registry[name] = registration{origin: handlerType.Name(), handle: func(ctx context.Context, message json.RawMessage, files []*os.File) (json.RawMessage, []*os.File, error) {
-		var request T
-		if err := json.Unmarshal(message, &request); err != nil {
-			return nil, nil, fmt.Errorf("Unmarshal(entry point request): %w", err)
-		}
+	method := unixconn.Register[api, T, invocationReply[R]](string(name))
+	handlers = append(handlers, method.Handler(func(ctx context.Context, _ unixconn.Peer, request T, files []*os.File) (invocationReply[R], []*os.File, error) {
+		setOrigin.Do(func() { log.SetPrefix("origin=" + handlerType.Name() + " ") })
 		response, output, err := handler.Handle(ctx, request, files)
 		if err != nil {
-			return nil, output, err
+			closeFiles(output)
+			log.Printf("%v", err)
+			code, ok := process.ExitCode(err)
+			if !ok {
+				code = 1
+			}
+			return invocationReply[R]{Error: err.Error(), ExitCode: code}, nil, nil
 		}
-		encoded, err := json.Marshal(response)
-		if err != nil {
-			return nil, output, fmt.Errorf("Marshal(entry point response): %w", err)
-		}
-		return encoded, output, nil
-	}}
-	return Entrypoint[T, R]{name: name}
+		return invocationReply[R]{Response: response}, output, nil
+	}))
+	return Entrypoint[T, R]{method: method}
 }
 
 // Call supplies the listener and its environment marker for a runner.
@@ -221,30 +245,9 @@ func run(ctx context.Context, value string) error {
 	if err := process.MarkInheritedFilesCloseOnExec(); err != nil {
 		return err
 	}
-	listener := os.NewFile(uintptr(fd), "entry point listener")
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM)
 	defer stop()
-	return serve(ctx, listener)
-}
-
-func serve(ctx context.Context, listener *os.File) error {
-	var setOrigin sync.Once
-	return unixconn.RunServer(ctx, listener, func(ctx context.Context, request unixconn.Request[invocation[json.RawMessage]]) (invocationReply[json.RawMessage], []*os.File, error) {
-		entry, ok := registry[request.Value.Name]
-		if !ok {
-			return invocationReply[json.RawMessage]{Error: fmt.Sprintf("unknown entry point %q", request.Value.Name), ExitCode: 1}, nil, nil
-		}
-		setOrigin.Do(func() { log.SetPrefix("origin=" + entry.origin + " ") })
-		response, files, err := entry.handle(ctx, request.Value.Request, request.Files)
-		if err != nil {
-			closeFiles(files)
-			log.Printf("%v", err)
-			code, ok := process.ExitCode(err)
-			if !ok {
-				code = 1
-			}
-			return invocationReply[json.RawMessage]{Error: err.Error(), ExitCode: code}, nil, nil
-		}
-		return invocationReply[json.RawMessage]{Response: response}, files, nil
+	return unixconn.WithServerFromFD(int(fd), func(server *unixconn.Server[api]) error {
+		return server.Run(ctx, handlers...)
 	})
 }

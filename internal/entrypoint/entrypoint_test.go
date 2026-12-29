@@ -14,7 +14,6 @@ import (
 
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
-	"github.com/pompon0/pompon0-qwen/utils/unixconn"
 	"golang.org/x/sys/unix"
 )
 
@@ -141,7 +140,7 @@ func TestEntrypointServesConcurrentEndpoints(t *testing.T) {
 			return err
 		}
 		return call.Command(ctx).Run()
-	}, func(ctx context.Context, child unixconn.Addr) error {
+	}, func(ctx context.Context, child Addr) error {
 		close(taskStarted)
 		_, files, err := echoEntrypoint.Call(ctx, child, testMessage{}, nil)
 		closeFiles(files)
