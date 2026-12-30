@@ -3,53 +3,68 @@ package io
 import (
 	"context"
 	"fmt"
-	"os"
 
-	"github.com/pompon0/pompon0-qwen/io/internal/fd"
 	"golang.org/x/sys/unix"
 )
 
-// Pipe borrows a pipe file. An operation that needs to wait owns its duplicate.
+// Pipe owns one end of a nonblocking pipe or FIFO.
 type Pipe struct {
-	file fd.File
+	file *file
 }
 
-// PipeFromFile borrows one end of a nonblocking anonymous pipe or open FIFO.
-// The caller must keep the original descriptor nonblocking while using Pipe.
-func PipeFromFile(file *os.File) (Pipe, error) {
-	info, err := file.Stat()
+// NewPipe creates a nonblocking pipe and returns its read and write ends.
+// The caller owns both ends and must close each one.
+func NewPipe() (reader, writer Pipe, err error) {
+	var descriptors [2]int
+	if err := unix.Pipe2(descriptors[:], unix.O_NONBLOCK|unix.O_CLOEXEC); err != nil {
+		return Pipe{}, Pipe{}, fmt.Errorf("Pipe2(): %w", err)
+	}
+	readFile, err := newFile(descriptors[0])
 	if err != nil {
-		return Pipe{}, fmt.Errorf("Stat(pipe): %w", err)
+		_ = unix.Close(descriptors[1])
+		return Pipe{}, Pipe{}, fmt.Errorf("newFile(pipe reader): %w", err)
 	}
-	if info.Mode()&os.ModeNamedPipe == 0 {
-		return Pipe{}, fmt.Errorf("file %q is not a pipe or FIFO", file.Name())
-	}
-	raw, err := file.SyscallConn()
+	writeFile, err := newFile(descriptors[1])
 	if err != nil {
-		return Pipe{}, fmt.Errorf("SyscallConn(pipe): %w", err)
+		readFile.close()
+		return Pipe{}, Pipe{}, fmt.Errorf("newFile(pipe writer): %w", err)
 	}
-	var flags int
-	var flagErr error
-	if err := raw.Control(func(fd uintptr) {
-		flags, flagErr = unix.FcntlInt(fd, unix.F_GETFL, 0)
-	}); err != nil {
-		return Pipe{}, fmt.Errorf("Control(pipe): %w", err)
-	}
-	if flagErr != nil {
-		return Pipe{}, fmt.Errorf("FcntlInt(pipe, F_GETFL): %w", flagErr)
-	}
-	if flags&unix.O_NONBLOCK == 0 {
-		return Pipe{}, fmt.Errorf("pipe %q must be nonblocking", file.Name())
-	}
-	return Pipe{file: fd.File{File: file}}, nil
+	return Pipe{file: readFile}, Pipe{file: writeFile}, nil
 }
 
-// Read reads up to len(data) bytes. Context cancellation closes the duplicate.
+// PipeFromFD duplicates an existing nonblocking pipe or FIFO descriptor.
+// The caller retains ownership of the original descriptor.
+func PipeFromFD(descriptor int) (Pipe, error) {
+	duplicate, err := duplicateNonblocking(descriptor)
+	if err != nil {
+		return Pipe{}, err
+	}
+	var info unix.Stat_t
+	if err := unix.Fstat(duplicate, &info); err != nil {
+		_ = unix.Close(duplicate)
+		return Pipe{}, fmt.Errorf("Fstat(pipe): %w", err)
+	}
+	if info.Mode&unix.S_IFMT != unix.S_IFIFO {
+		_ = unix.Close(duplicate)
+		return Pipe{}, fmt.Errorf("descriptor %d is not a pipe or FIFO", descriptor)
+	}
+	file, err := newFile(duplicate)
+	if err != nil {
+		return Pipe{}, err
+	}
+	return Pipe{file: file}, nil
+}
+
+func (p Pipe) Close() {
+	p.file.close()
+}
+
+// Read reads up to len(data) bytes and waits for readiness until ctx is canceled.
 func (p Pipe) Read(ctx context.Context, data []byte) (int, error) {
-	return p.file.Read(ctx, data, true)
+	return p.file.read(ctx, data, true)
 }
 
 // Write writes the full buffer or returns the number of bytes written and an error.
 func (p Pipe) Write(ctx context.Context, data []byte) (int, error) {
-	return p.file.Write(ctx, data, true)
+	return p.file.write(ctx, data, true)
 }

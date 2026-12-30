@@ -11,18 +11,51 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestPipeReadCancellationLeavesOriginalOpen(t *testing.T) {
-	reader, writer, err := os.Pipe()
+func TestNewPipe(t *testing.T) {
+	reader, writer, err := NewPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reader.Close()
 	defer writer.Close()
 
-	pipe, err := PipeFromFile(reader)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if n, err := writer.Write(ctx, []byte{7}); n != 1 || err != nil {
+		t.Fatalf("Write returned %d, %v", n, err)
+	}
+	writer.Close()
+	var data [1]byte
+	if n, err := reader.Read(ctx, data[:]); n != 1 || err != nil || data[0] != 7 {
+		t.Fatalf("Read returned %d, %v, data %v", n, err, data)
+	}
+	if n, err := reader.Read(ctx, data[:]); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Read after draining pipe returned %d, %v, want EOF", n, err)
+	}
+}
+
+func testPipe(t *testing.T, write bool) (Pipe, *os.File) {
+	t.Helper()
+	var pair [2]int
+	if err := unix.Pipe2(pair[:], unix.O_CLOEXEC|unix.O_NONBLOCK); err != nil {
+		t.Fatal(err)
+	}
+	if write {
+		pair[0], pair[1] = pair[1], pair[0]
+	}
+	peer := os.NewFile(uintptr(pair[1]), "pipe peer")
+	t.Cleanup(func() { _ = peer.Close() })
+	pipe, err := PipeFromFD(pair[0])
+	_ = unix.Close(pair[0])
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(pipe.Close)
+	return pipe, peer
+}
+
+func TestPipeReadCancellationKeepsPipeOpen(t *testing.T) {
+	pipe, writer := testPipe(t, false)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	var data [1]byte
@@ -47,17 +80,7 @@ func TestPipeReadCancellationLeavesOriginalOpen(t *testing.T) {
 }
 
 func TestPipeWriteCancellationPreservesPartialCount(t *testing.T) {
-	reader, writer, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reader.Close()
-	defer writer.Close()
-
-	pipe, err := PipeFromFile(writer)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pipe, reader := testPipe(t, true)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	data := make([]byte, 1<<20)
@@ -97,8 +120,8 @@ func TestPipeRejectsBlockingDescriptorWithoutChangingFlags(t *testing.T) {
 	defer unix.Close(pair[1])
 	reader := os.NewFile(uintptr(pair[0]), "blocking pipe")
 	defer reader.Close()
-	if _, err := PipeFromFile(reader); err == nil {
-		t.Fatal("PipeFromFile accepted a blocking descriptor")
+	if _, err := PipeFromFD(pair[0]); err == nil {
+		t.Fatal("PipeFromFD accepted a blocking descriptor")
 	}
 	flags, err := unix.FcntlInt(uintptr(pair[0]), unix.F_GETFL, 0)
 	if err != nil || flags&unix.O_NONBLOCK != 0 {

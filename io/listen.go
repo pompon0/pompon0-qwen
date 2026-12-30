@@ -2,19 +2,23 @@ package io
 
 import (
 	"fmt"
-	"os"
 
+	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
 
-func listenSocket(family, kind int, address unix.Sockaddr, ipv6Only bool, unlinkPath string) (file *os.File, bound unix.Sockaddr, err error) {
-	descriptor, err := unix.Socket(family, kind|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+func listenSocket(family, kind int, address unix.Sockaddr, ipv6Only bool, unlinkPath utils.Option[utils.AbsPath]) (file *file, bound unix.Sockaddr, err error) {
+	descriptor, err := unix.Socket(family, kind|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("Socket(): %w", err)
 	}
+	socket, err := newFile(descriptor)
+	if err != nil {
+		return nil, nil, err
+	}
 	defer func() {
 		if err != nil {
-			_ = unix.Close(descriptor)
+			socket.close()
 		}
 	}()
 	if family == unix.AF_INET6 {
@@ -34,10 +38,10 @@ func listenSocket(family, kind int, address unix.Sockaddr, ipv6Only bool, unlink
 	if err := unix.Bind(descriptor, address); err != nil {
 		return nil, nil, fmt.Errorf("Bind(): %w", err)
 	}
-	if unlinkPath != "" {
+	if path, ok := unlinkPath.Get(); ok {
 		defer func() {
 			if err != nil {
-				_ = unix.Unlink(unlinkPath)
+				_ = unix.Unlink(path.String())
 			}
 		}()
 	}
@@ -48,5 +52,5 @@ func listenSocket(family, kind int, address unix.Sockaddr, ipv6Only bool, unlink
 	if err != nil {
 		return nil, nil, fmt.Errorf("Getsockname(): %w", err)
 	}
-	return os.NewFile(uintptr(descriptor), "listening socket"), bound, nil
+	return socket, bound, nil
 }

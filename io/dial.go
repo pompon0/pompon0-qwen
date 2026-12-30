@@ -3,24 +3,26 @@ package io
 import (
 	"context"
 	"fmt"
-	"os"
 
 	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
 
-func dialSocket(ctx context.Context, family, kind int, local utils.Option[unix.Sockaddr], remote unix.Sockaddr) (file *os.File, err error) {
+func dialSocket(ctx context.Context, family, kind int, local utils.Option[unix.Sockaddr], remote unix.Sockaddr) (file *file, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	descriptor, err := unix.Socket(family, kind|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	descriptor, err := unix.Socket(family, kind|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("Socket(): %w", err)
 	}
-	socket := os.NewFile(uintptr(descriptor), "dial socket")
+	socket, err := newFile(descriptor)
+	if err != nil {
+		return nil, err
+	}
 	defer func() {
 		if err != nil {
-			_ = socket.Close()
+			socket.close()
 		}
 	}()
 	if addr, ok := local.Get(); ok {
@@ -52,56 +54,31 @@ func dialSocket(ctx context.Context, family, kind int, local utils.Option[unix.S
 	return socket, nil
 }
 
-func waitForConnect(ctx context.Context, file *os.File) error {
-	raw, err := file.SyscallConn()
-	if err != nil {
-		return fmt.Errorf("SyscallConn(): %w", err)
-	}
-	// Dialing still owns the file exclusively, so cancellation can close it
-	// directly. Wait for the cancellation callback if it has already started.
-	closed := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(closed)
-		_ = file.Close()
-	})
-	var connectErr error
-	waitErr := raw.Write(func(descriptor uintptr) bool {
-		// Check before waiting as well. The connection may already have
-		// completed by the time the poller prepares this operation.
-		fd := int(descriptor)
-		status, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_ERROR)
+func waitForConnect(ctx context.Context, file *file) error {
+	return file.operate(ctx, &file.writeDirection, func(descriptor int) error {
+		status, err := unix.GetsockoptInt(descriptor, unix.SOL_SOCKET, unix.SO_ERROR)
 		if err != nil {
-			connectErr = fmt.Errorf("GetsockoptInt(SO_ERROR): %w", err)
-			return true
+			return fmt.Errorf("GetsockoptInt(SO_ERROR): %w", err)
 		}
 		switch errno := unix.Errno(status); errno {
-		case 0:
-			// Writability can be reported spuriously. Verify the peer exists.
-			_, err := unix.Getpeername(fd)
-			switch err {
-			case nil:
-				return true
-			case unix.ENOTCONN, unix.EINTR:
-				return false
-			default:
-				connectErr = fmt.Errorf("Getpeername(): %w", err)
-				return true
-			}
+		case 0: // OK
 		case unix.EINPROGRESS, unix.EALREADY, unix.EINTR:
-			return false
+			return unix.EAGAIN
 		case unix.EISCONN:
-			return true
+			return nil
 		default:
-			connectErr = fmt.Errorf("Connect(): %w", errno)
-			return true
+			return fmt.Errorf("Connect(): %w", errno)
 		}
+		// Writability can be reported spuriously. Verify the peer exists.
+		switch _, err := unix.Getpeername(descriptor); err {
+		case nil: // OK
+		case unix.ENOTCONN:
+			return unix.EAGAIN
+		case unix.EINTR:
+			return err
+		default:
+			return fmt.Errorf("Getpeername(): %w", err)
+		}
+		return nil
 	})
-	if !stop() {
-		<-closed
-		return ctx.Err()
-	}
-	if waitErr != nil {
-		return fmt.Errorf("Write(connect readiness): %w", waitErr)
-	}
-	return connectErr
 }

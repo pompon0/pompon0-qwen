@@ -2,7 +2,6 @@ package io
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,14 +10,13 @@ import (
 	"sync"
 	"syscall"
 
-	"github.com/pompon0/pompon0-qwen/io/internal/fd"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
 
 // UnixConn owns a Unix socket and exposes cancellable byte and message I/O.
 type UnixConn struct {
-	file      fd.File
+	file      *file
 	network   string
 	connected bool
 }
@@ -48,35 +46,82 @@ func DialUnix(ctx context.Context, network string, local utils.Option[net.UnixAd
 	if err != nil {
 		return nil, fmt.Errorf("DialUnix(%s): %w", remote.Name, err)
 	}
-	return &UnixConn{file: fd.File{File: file}, network: network, connected: true}, nil
+	return &UnixConn{file: file, network: network, connected: true}, nil
 }
 
-// WrapUnixConn copies an existing standard Unix socket to an independently
-// owned file. The caller retains ownership of conn.
-func WrapUnixConn(conn *net.UnixConn) (*UnixConn, error) {
-	file, err := conn.File()
+// UnixConnFromFD duplicates a nonblocking Unix connection or datagram socket.
+// The caller retains ownership of the original descriptor.
+func UnixConnFromFD(descriptor int) (*UnixConn, error) {
+	duplicate, err := duplicateNonblocking(descriptor)
 	if err != nil {
-		return nil, fmt.Errorf("File(unix socket): %w", err)
+		return nil, err
 	}
-	return &UnixConn{file: fd.File{File: file}, network: conn.LocalAddr().Network(), connected: conn.RemoteAddr() != nil}, nil
+	network, connected, err := unixConnection(duplicate)
+	if err != nil {
+		_ = unix.Close(duplicate)
+		return nil, err
+	}
+	file, err := newFile(duplicate)
+	if err != nil {
+		return nil, err
+	}
+	return &UnixConn{file: file, network: network, connected: connected}, nil
 }
 
-func (c *UnixConn) Close() error {
-	return c.file.Close()
+func unixSocketNetwork(descriptor int) (string, error) {
+	family, err := unix.GetsockoptInt(descriptor, unix.SOL_SOCKET, unix.SO_DOMAIN)
+	if err != nil {
+		return "", fmt.Errorf("GetsockoptInt(SO_DOMAIN): %w", err)
+	}
+	if family != unix.AF_UNIX {
+		return "", fmt.Errorf("descriptor %d is not a Unix socket", descriptor)
+	}
+	kind, err := unix.GetsockoptInt(descriptor, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil {
+		return "", fmt.Errorf("GetsockoptInt(SO_TYPE): %w", err)
+	}
+	switch kind {
+	case unix.SOCK_STREAM:
+		return "unix", nil
+	case unix.SOCK_DGRAM:
+		return "unixgram", nil
+	case unix.SOCK_SEQPACKET:
+		return "unixpacket", nil
+	default:
+		return "", unix.ESOCKTNOSUPPORT
+	}
+}
+
+func unixConnection(descriptor int) (network string, connected bool, err error) {
+	network, err = unixSocketNetwork(descriptor)
+	if err != nil {
+		return "", false, err
+	}
+	if _, err := unix.Getpeername(descriptor); err != nil {
+		if network == "unixgram" && err == unix.ENOTCONN {
+			return network, false, nil
+		}
+		return "", false, fmt.Errorf("Getpeername(Unix): %w", err)
+	}
+	return network, true, nil
+}
+
+func (c *UnixConn) Close() {
+	c.file.close()
 }
 
 func (c *UnixConn) Read(ctx context.Context, data []byte) (int, error) {
-	return c.file.Read(ctx, data, c.network != "unixgram")
+	return c.file.read(ctx, data, c.network != "unixgram")
 }
 
 func (c *UnixConn) Write(ctx context.Context, data []byte) (int, error) {
-	return c.file.Write(ctx, data, c.network == "unix")
+	return c.file.write(ctx, data, c.network == "unix")
 }
 
 func (c *UnixConn) ReadFrom(ctx context.Context, data []byte) (int, utils.Option[net.UnixAddr], error) {
 	var n int
 	var from unix.Sockaddr
-	err := c.file.Operate(ctx, fd.ReadReady, func(fd int) error {
+	err := c.file.operate(ctx, &c.file.readDirection, func(fd int) error {
 		var err error
 		n, from, err = unix.Recvfrom(fd, data, 0)
 		n = max(n, 0)
@@ -92,7 +137,7 @@ func (c *UnixConn) ReadFrom(ctx context.Context, data []byte) (int, utils.Option
 
 func (c *UnixConn) ReadMsg(ctx context.Context, data, control []byte) (n, oobn, flags int, from utils.Option[net.UnixAddr], err error) {
 	var address syscall.Sockaddr
-	err = c.file.Operate(ctx, fd.ReadReady, func(fd int) error {
+	err = c.file.operate(ctx, &c.file.readDirection, func(fd int) error {
 		var err error
 		// The standard decoder keeps its address buffer on the stack.
 		n, oobn, flags, address, err = syscall.Recvmsg(fd, data, control, unix.MSG_CMSG_CLOEXEC)
@@ -129,7 +174,7 @@ func (c *UnixConn) WriteMsg(ctx context.Context, data, control []byte, to utils.
 		}
 		address = &unix.SockaddrUnix{Name: to.Name}
 	}
-	err = c.file.Operate(ctx, fd.WriteReady, func(fd int) error {
+	err = c.file.operate(ctx, &c.file.writeDirection, func(fd int) error {
 		var err error
 		n, err = unix.SendmsgN(fd, data, control, address, 0)
 		n = max(n, 0)
@@ -150,10 +195,52 @@ func unixAddress(address unix.Sockaddr, network string) utils.Option[net.UnixAdd
 
 // UnixListener owns a Unix socket and exposes cancellable accepts.
 type UnixListener struct {
-	file       fd.File
+	file       *file
 	addr       net.UnixAddr
-	unlinkPath string
+	unlinkPath utils.Option[utils.AbsPath]
 	unlink     sync.Once
+}
+
+// UnixListenerFromFD duplicates a nonblocking Unix stream or sequenced-packet
+// listener. The caller retains ownership of the original descriptor and socket path.
+func UnixListenerFromFD(descriptor int) (*UnixListener, error) {
+	duplicate, err := duplicateNonblocking(descriptor)
+	if err != nil {
+		return nil, err
+	}
+	addr, err := unixListenerAddr(duplicate)
+	if err != nil {
+		_ = unix.Close(duplicate)
+		return nil, err
+	}
+	file, err := newFile(duplicate)
+	if err != nil {
+		return nil, err
+	}
+	return &UnixListener{file: file, addr: addr}, nil
+}
+
+func unixListenerAddr(descriptor int) (net.UnixAddr, error) {
+	network, err := unixSocketNetwork(descriptor)
+	if err != nil {
+		return net.UnixAddr{}, err
+	}
+	listening, err := unix.GetsockoptInt(descriptor, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
+	if err != nil {
+		return net.UnixAddr{}, fmt.Errorf("GetsockoptInt(SO_ACCEPTCONN): %w", err)
+	}
+	if listening == 0 {
+		return net.UnixAddr{}, fmt.Errorf("descriptor %d is not listening", descriptor)
+	}
+	addr, err := unix.Getsockname(descriptor)
+	if err != nil {
+		return net.UnixAddr{}, fmt.Errorf("Getsockname(Unix): %w", err)
+	}
+	local, ok := addr.(*unix.SockaddrUnix)
+	if !ok {
+		return net.UnixAddr{}, fmt.Errorf("unexpected Unix socket address %T", addr)
+	}
+	return net.UnixAddr{Name: local.Name, Net: network}, nil
 }
 
 // ListenUnix binds a Unix stream or sequenced-packet address.
@@ -172,23 +259,24 @@ func ListenUnix(network string, local net.UnixAddr) (*UnixListener, error) {
 		return nil, &net.AddrError{Err: "missing address", Addr: local.Name}
 	}
 	local.Net = network
-	var unlinkPath string
+	unlinkPath := utils.None[utils.AbsPath]()
 	if local.Name[0] != '@' && local.Name[0] != 0 {
-		unlinkPath = local.Name
-		if !filepath.IsAbs(unlinkPath) {
+		path := local.Name
+		if !filepath.IsAbs(path) {
 			dir, err := os.Getwd()
 			if err != nil {
 				return nil, fmt.Errorf("Getwd(): %w", err)
 			}
 			// Preserve the kernel's resolution of symlinks followed by "..".
-			unlinkPath = dir + "/" + unlinkPath
+			path = dir + "/" + path
 		}
+		unlinkPath = utils.Some(utils.AbsPath(path))
 	}
 	file, _, err := listenSocket(unix.AF_UNIX, kind, &unix.SockaddrUnix{Name: local.Name}, false, unlinkPath)
 	if err != nil {
 		return nil, fmt.Errorf("ListenUnix(%s): %w", local.Name, err)
 	}
-	return &UnixListener{file: fd.File{File: file}, addr: local, unlinkPath: unlinkPath}, nil
+	return &UnixListener{file: file, addr: local, unlinkPath: unlinkPath}, nil
 }
 
 func (l *UnixListener) Addr() net.Addr {
@@ -196,21 +284,17 @@ func (l *UnixListener) Addr() net.Addr {
 	return &addr
 }
 
-func (l *UnixListener) Close() error {
-	var unlinkErr error
+func (l *UnixListener) Close() {
 	l.unlink.Do(func() {
-		if l.unlinkPath == "" {
-			return
-		}
-		if err := unix.Unlink(l.unlinkPath); err != nil && !errors.Is(err, unix.ENOENT) {
-			unlinkErr = fmt.Errorf("Unlink(%s): %w", l.unlinkPath, err)
+		if path, ok := l.unlinkPath.Get(); ok {
+			_ = unix.Unlink(path.String())
 		}
 	})
-	return errors.Join(unlinkErr, l.file.Close())
+	l.file.close()
 }
 
 func (l *UnixListener) Accept(ctx context.Context) (*UnixConn, error) {
-	conn, err := l.file.Accept(ctx)
+	conn, err := l.file.accept(ctx)
 	if err != nil {
 		return nil, err
 	}

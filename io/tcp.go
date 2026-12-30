@@ -7,24 +7,52 @@ import (
 	"net"
 	"strconv"
 
-	"github.com/pompon0/pompon0-qwen/io/internal/fd"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
 )
 
 // TCPConn owns a TCP socket and exposes cancellable byte I/O.
 type TCPConn struct {
-	file fd.File
+	file *file
 }
 
-// WrapTCPConn copies an existing standard TCP socket to an independently
-// owned file. The caller retains ownership of conn.
-func WrapTCPConn(conn *net.TCPConn) (*TCPConn, error) {
-	file, err := conn.File()
+// TCPConnFromFD duplicates a connected nonblocking TCP descriptor.
+// The caller retains ownership of the original descriptor.
+func TCPConnFromFD(descriptor int) (*TCPConn, error) {
+	duplicate, err := duplicateNonblocking(descriptor)
 	if err != nil {
-		return nil, fmt.Errorf("File(tcp socket): %w", err)
+		return nil, err
 	}
-	return &TCPConn{file: fd.File{File: file}}, nil
+	if err := checkTCPConnection(duplicate); err != nil {
+		_ = unix.Close(duplicate)
+		return nil, err
+	}
+	file, err := newFile(duplicate)
+	if err != nil {
+		return nil, err
+	}
+	return &TCPConn{file: file}, nil
+}
+
+func checkTCPConnection(descriptor int) error {
+	protocol, err := unix.GetsockoptInt(descriptor, unix.SOL_SOCKET, unix.SO_PROTOCOL)
+	if err != nil {
+		return fmt.Errorf("GetsockoptInt(SO_PROTOCOL): %w", err)
+	}
+	if protocol != unix.IPPROTO_TCP {
+		return fmt.Errorf("descriptor %d is not a TCP socket", descriptor)
+	}
+	kind, err := unix.GetsockoptInt(descriptor, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil {
+		return fmt.Errorf("GetsockoptInt(SO_TYPE): %w", err)
+	}
+	if kind != unix.SOCK_STREAM {
+		return fmt.Errorf("descriptor %d is not a TCP stream socket", descriptor)
+	}
+	if _, err := unix.Getpeername(descriptor); err != nil {
+		return fmt.Errorf("Getpeername(TCP): %w", err)
+	}
+	return nil
 }
 
 // DialTCP connects a fresh TCP socket using the caller's context.
@@ -68,7 +96,7 @@ func DialTCP(ctx context.Context, network string, local utils.Option[net.TCPAddr
 	if err != nil {
 		return nil, fmt.Errorf("DialTCP(%s): %w", remote.String(), err)
 	}
-	return &TCPConn{file: fd.File{File: file}}, nil
+	return &TCPConn{file: file}, nil
 }
 
 func localTCP6(local utils.Option[net.TCPAddr]) bool {
@@ -114,21 +142,21 @@ func tcpSockaddr(family int, addr net.TCPAddr) (unix.Sockaddr, error) {
 	return result, nil
 }
 
-func (c *TCPConn) Close() error {
-	return c.file.Close()
+func (c *TCPConn) Close() {
+	c.file.close()
 }
 
 func (c *TCPConn) Read(ctx context.Context, data []byte) (int, error) {
-	return c.file.Read(ctx, data, true)
+	return c.file.read(ctx, data, true)
 }
 
 func (c *TCPConn) Write(ctx context.Context, data []byte) (int, error) {
-	return c.file.Write(ctx, data, true)
+	return c.file.write(ctx, data, true)
 }
 
 // TCPListener owns a TCP socket and exposes cancellable accepts.
 type TCPListener struct {
-	file fd.File
+	file *file
 	addr net.TCPAddr
 }
 
@@ -166,7 +194,7 @@ func listenTCP(family int, ipv6Only bool, local net.TCPAddr) (*TCPListener, erro
 	if err != nil {
 		return nil, err
 	}
-	file, bound, err := listenSocket(family, unix.SOCK_STREAM, address, ipv6Only, "")
+	file, bound, err := listenSocket(family, unix.SOCK_STREAM, address, ipv6Only, utils.None[utils.AbsPath]())
 	if err != nil {
 		return nil, err
 	}
@@ -178,18 +206,20 @@ func listenTCP(family int, ipv6Only bool, local net.TCPAddr) (*TCPListener, erro
 	case *unix.SockaddrInet6:
 		addr = net.TCPAddr{IP: bound.Addr[:], Port: bound.Port, Zone: local.Zone}
 	default:
-		_ = file.Close()
+		file.close()
 		return nil, fmt.Errorf("unexpected TCP socket address %T", bound)
 	}
-	return &TCPListener{file: fd.File{File: file}, addr: addr}, nil
+	return &TCPListener{file: file, addr: addr}, nil
 }
 
-func (l *TCPListener) Close() error { return l.file.Close() }
+func (l *TCPListener) Close() {
+	l.file.close()
+}
 
 func (l *TCPListener) Addr() net.Addr { return &l.addr }
 
 func (l *TCPListener) Accept(ctx context.Context) (*TCPConn, error) {
-	conn, err := l.file.Accept(ctx)
+	conn, err := l.file.accept(ctx)
 	if err != nil {
 		return nil, err
 	}

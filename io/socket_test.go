@@ -15,27 +15,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func unixPair(t *testing.T) (*net.UnixConn, *net.UnixConn) {
+func unixPair(t *testing.T) (*UnixConn, *os.File) {
 	t.Helper()
 	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := os.NewFile(uintptr(pair[0]), "test socket")
-	second := os.NewFile(uintptr(pair[1]), "test peer")
-	defer first.Close()
-	defer second.Close()
-	conn, err := net.FileConn(first)
+	defer unix.Close(pair[0])
+	peer := os.NewFile(uintptr(pair[1]), "test peer")
+	t.Cleanup(func() { _ = peer.Close() })
+	if err := unix.SetsockoptInt(pair[0], unix.SOL_SOCKET, unix.SO_SNDBUF, 4096); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := UnixConnFromFD(pair[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { conn.Close() })
-	peer, err := net.FileConn(second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { peer.Close() })
-	return conn.(*net.UnixConn), peer.(*net.UnixConn)
+	t.Cleanup(conn.Close)
+	return conn, peer
 }
 
 func TestTCPListenerCancellationKeepsOriginalOpen(t *testing.T) {
@@ -88,17 +85,9 @@ func TestTCPListenerCancellationKeepsOriginalOpen(t *testing.T) {
 }
 
 func TestUnixWriteCancellationPreservesPartialCount(t *testing.T) {
-	standard, peer := unixPair(t)
-	conn, err := WrapUnixConn(standard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn, peer := unixPair(t)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	if err := standard.SetWriteBuffer(4096); err != nil {
-		t.Fatal(err)
-	}
 	writeCtx, stopWriting := context.WithTimeout(ctx, 20*time.Millisecond)
 	defer stopWriting()
 	data := make([]byte, 1<<20)
@@ -187,9 +176,7 @@ func TestUnixListenerAcceptsSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	if err := peer.Close(); err != nil {
-		t.Fatal(err)
-	}
+	peer.Close()
 	var data [1]byte
 	if n, err := conn.Read(ctx, data[:]); n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("Read after peer close returned %d, %v", n, err)
@@ -203,28 +190,10 @@ func TestUnixDatagramAddresses(t *testing.T) {
 	dir := t.TempDir()
 	sender := net.UnixAddr{Name: filepath.Join(dir, "sender"), Net: "unixgram"}
 	receiver := net.UnixAddr{Name: filepath.Join(dir, "receiver"), Net: "unixgram"}
-	source, err := net.ListenUnixgram("unixgram", &sender)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer source.Close()
-	destination, err := net.ListenUnixgram("unixgram", &receiver)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer destination.Close()
+	src := boundUnixDatagram(t, sender)
+	dst := boundUnixDatagram(t, receiver)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	src, err := WrapUnixConn(source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer src.Close()
-	dst, err := WrapUnixConn(destination)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dst.Close()
 	if n, err := src.WriteTo(ctx, []byte{12}, receiver); n != 1 || err != nil {
 		t.Fatalf("WriteTo returned %d, %v", n, err)
 	}
@@ -234,6 +203,24 @@ func TestUnixDatagramAddresses(t *testing.T) {
 	if err != nil || n != 1 || data[0] != 12 || !ok || address != sender {
 		t.Fatalf("ReadFrom returned %d, %v, %v, data %v", n, address, err, data)
 	}
+}
+
+func boundUnixDatagram(t *testing.T, address net.UnixAddr) *UnixConn {
+	t.Helper()
+	descriptor, err := unix.Socket(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(descriptor)
+	if err := unix.Bind(descriptor, &unix.SockaddrUnix{Name: address.Name}); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := UnixConnFromFD(descriptor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(conn.Close)
+	return conn
 }
 
 func TestDialUnixFailsWhenListenerQueueIsFull(t *testing.T) {
@@ -292,19 +279,13 @@ func TestDialTCPBindsLocalAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer peer.Close()
-			raw, err := peer.file.SyscallConn()
-			if err != nil {
-				t.Fatal(err)
-			}
 			var peerAddr unix.Sockaddr
-			var addressErr error
-			if err := raw.Control(func(fd uintptr) {
-				peerAddr, addressErr = unix.Getpeername(int(fd))
+			if err := peer.file.operate(ctx, &peer.file.readDirection, func(descriptor int) error {
+				var err error
+				peerAddr, err = unix.Getpeername(descriptor)
+				return err
 			}); err != nil {
 				t.Fatal(err)
-			}
-			if addressErr != nil {
-				t.Fatal(addressErr)
 			}
 			var sourcePort int
 			switch addr := peerAddr.(type) {
@@ -401,6 +382,55 @@ func TestDialTCPCancelsWhileBacklogFull(t *testing.T) {
 	}
 }
 
+func TestUnixListenerFromFD(t *testing.T) {
+	for network, kind := range map[string]int{"unix": unix.SOCK_STREAM, "unixpacket": unix.SOCK_SEQPACKET} {
+		t.Run(network, func(t *testing.T) {
+			descriptor, err := unix.Socket(unix.AF_UNIX, kind|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(descriptor)
+			path := filepath.Join(t.TempDir(), "rpc.sock")
+			if err := unix.Bind(descriptor, &unix.SockaddrUnix{Name: path}); err != nil {
+				t.Fatal(err)
+			}
+			if listener, err := UnixListenerFromFD(descriptor); err == nil {
+				listener.Close()
+				t.Fatal("UnixListenerFromFD accepted a socket before listen")
+			}
+			if err := unix.Listen(descriptor, 1); err != nil {
+				t.Fatal(err)
+			}
+			first, err := UnixListenerFromFD(descriptor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first.Close()
+
+			listener, err := UnixListenerFromFD(descriptor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			if addr := listener.Addr(); addr.Network() != network || addr.String() != path {
+				t.Fatalf("Addr returned %s %s, want %s %s", addr.Network(), addr, network, path)
+			}
+			peer, err := net.DialTimeout(network, path, time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			conn, err := listener.Accept(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Close()
+		})
+	}
+}
+
 func TestUnixListenerOwnsFilesystemPath(t *testing.T) {
 	addr := net.UnixAddr{Name: filepath.Join(t.TempDir(), "rpc.sock"), Net: "unix"}
 	listener, err := ListenUnix("unix", addr)
@@ -418,9 +448,7 @@ func TestUnixListenerOwnsFilesystemPath(t *testing.T) {
 	if info, err := os.Lstat(addr.Name); err != nil || info.Mode()&os.ModeSocket == 0 {
 		t.Fatalf("original socket path missing after failed bind: %v, %v", info, err)
 	}
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	listener.Close()
 	if _, err := os.Lstat(addr.Name); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("socket path after close: %v, want not exist", err)
 	}

@@ -76,9 +76,9 @@ func benchmarkWrite(b *testing.B, peer io.Reader, write transfer) {
 	}
 }
 
-func benchmarkAccept(b *testing.B, addr net.Addr, accept func() (io.Closer, error)) {
+func benchmarkAccept[T any](b *testing.B, addr net.Addr, accept func() (T, error), closeConn func(T)) {
 	var clients [batchSize]net.Conn
-	var accepted [batchSize]io.Closer
+	var accepted [batchSize]T
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; {
@@ -103,7 +103,7 @@ func benchmarkAccept(b *testing.B, addr net.Addr, accept func() (io.Closer, erro
 
 		b.StopTimer()
 		for j := range count {
-			accepted[j].Close()
+			closeConn(accepted[j])
 			clients[j].Close()
 		}
 		i += count
@@ -182,6 +182,18 @@ func benchmarkUnixTransferStages(b *testing.B, conn, peer *net.UnixConn) {
 	})
 }
 
+func fromBenchmarkFD[T any](source syscall.Conn, fromFD func(int) (T, error)) (value T, err error) {
+	raw, err := source.SyscallConn()
+	if err != nil {
+		return value, err
+	}
+	controlErr := raw.Control(func(fd uintptr) { value, err = fromFD(int(fd)) })
+	if controlErr != nil {
+		return value, controlErr
+	}
+	return value, err
+}
+
 func BenchmarkReadyIO(b *testing.B) {
 	ctx, cancel := context.WithCancel(b.Context())
 	defer cancel()
@@ -193,14 +205,16 @@ func BenchmarkReadyIO(b *testing.B) {
 		}
 		defer reader.Close()
 		defer writer.Close()
-		readPipe, err := qwenio.PipeFromFile(reader)
+		readPipe, err := fromBenchmarkFD(reader, qwenio.PipeFromFD)
 		if err != nil {
 			b.Fatal(err)
 		}
-		writePipe, err := qwenio.PipeFromFile(writer)
+		defer readPipe.Close()
+		writePipe, err := fromBenchmarkFD(writer, qwenio.PipeFromFD)
 		if err != nil {
 			b.Fatal(err)
 		}
+		defer writePipe.Close()
 		benchmarkTransfers(b, "byte", reader, writer, reader,
 			reader.Read, func(data []byte) (int, error) { return readPipe.Read(ctx, data) },
 			writer.Write, func(data []byte) (int, error) { return writePipe.Write(ctx, data) })
@@ -222,7 +236,7 @@ func BenchmarkReadyIO(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer conn.Close()
-		wrappedConn, err := qwenio.WrapUnixConn(conn)
+		wrappedConn, err := fromBenchmarkFD(conn, qwenio.UnixConnFromFD)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -243,7 +257,7 @@ func BenchmarkReadyIO(b *testing.B) {
 				return n, err
 			})
 		b.Run("Accept/standard", func(b *testing.B) {
-			benchmarkAccept(b, listener.Addr(), func() (io.Closer, error) { return listener.AcceptUnix() })
+			benchmarkAccept(b, listener.Addr(), listener.AcceptUnix, func(conn *net.UnixConn) { _ = conn.Close() })
 		})
 		b.Run("Accept/cancellable", func(b *testing.B) {
 			listener, err := qwenio.ListenUnix("unix", net.UnixAddr{Name: filepath.Join(b.TempDir(), "rpc.sock"), Net: "unix"})
@@ -251,7 +265,7 @@ func BenchmarkReadyIO(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer listener.Close()
-			benchmarkAccept(b, listener.Addr(), func() (io.Closer, error) { return listener.Accept(ctx) })
+			benchmarkAccept(b, listener.Addr(), func() (*qwenio.UnixConn, error) { return listener.Accept(ctx) }, (*qwenio.UnixConn).Close)
 		})
 	})
 
@@ -271,7 +285,7 @@ func BenchmarkReadyIO(b *testing.B) {
 			b.Fatal(err)
 		}
 		defer conn.Close()
-		wrappedConn, err := qwenio.WrapTCPConn(conn)
+		wrappedConn, err := fromBenchmarkFD(conn, qwenio.TCPConnFromFD)
 		if err != nil {
 			b.Fatal(err)
 		}
@@ -280,7 +294,7 @@ func BenchmarkReadyIO(b *testing.B) {
 			conn.Read, func(data []byte) (int, error) { return wrappedConn.Read(ctx, data) },
 			conn.Write, func(data []byte) (int, error) { return wrappedConn.Write(ctx, data) })
 		b.Run("Accept/standard", func(b *testing.B) {
-			benchmarkAccept(b, listener.Addr(), func() (io.Closer, error) { return listener.AcceptTCP() })
+			benchmarkAccept(b, listener.Addr(), listener.AcceptTCP, func(conn *net.TCPConn) { _ = conn.Close() })
 		})
 		b.Run("Accept/cancellable", func(b *testing.B) {
 			listener, err := qwenio.ListenTCP("tcp4", net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -288,7 +302,7 @@ func BenchmarkReadyIO(b *testing.B) {
 				b.Fatal(err)
 			}
 			defer listener.Close()
-			benchmarkAccept(b, listener.Addr(), func() (io.Closer, error) { return listener.Accept(ctx) })
+			benchmarkAccept(b, listener.Addr(), func() (*qwenio.TCPConn, error) { return listener.Accept(ctx) }, (*qwenio.TCPConn).Close)
 		})
 	})
 }
