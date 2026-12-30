@@ -14,7 +14,7 @@ import (
 
 // TCPConn owns a TCP socket and exposes cancellable byte I/O.
 type TCPConn struct {
-	socket
+	file fd.File
 }
 
 // WrapTCPConn copies an existing standard TCP socket to an independently
@@ -24,7 +24,7 @@ func WrapTCPConn(conn *net.TCPConn) (*TCPConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("File(tcp socket): %w", err)
 	}
-	return &TCPConn{socket{fd.File{File: file}}}, nil
+	return &TCPConn{file: fd.File{File: file}}, nil
 }
 
 // DialTCP connects a fresh TCP socket using the caller's context.
@@ -68,7 +68,7 @@ func DialTCP(ctx context.Context, network string, local utils.Option[net.TCPAddr
 	if err != nil {
 		return nil, fmt.Errorf("DialTCP(%s): %w", remote.String(), err)
 	}
-	return &TCPConn{socket{fd.File{File: file}}}, nil
+	return &TCPConn{file: fd.File{File: file}}, nil
 }
 
 func localTCP6(local utils.Option[net.TCPAddr]) bool {
@@ -114,6 +114,10 @@ func tcpSockaddr(family int, addr net.TCPAddr) (unix.Sockaddr, error) {
 	return result, nil
 }
 
+func (c *TCPConn) Close() error {
+	return c.file.Close()
+}
+
 func (c *TCPConn) Read(ctx context.Context, data []byte) (int, error) {
 	return c.file.Read(ctx, data, true)
 }
@@ -124,7 +128,7 @@ func (c *TCPConn) Write(ctx context.Context, data []byte) (int, error) {
 
 // TCPListener owns a TCP socket and exposes cancellable accepts.
 type TCPListener struct {
-	socket
+	file fd.File
 	addr net.TCPAddr
 }
 
@@ -177,17 +181,17 @@ func listenTCP(family int, ipv6Only bool, local net.TCPAddr) (*TCPListener, erro
 		_ = file.Close()
 		return nil, fmt.Errorf("unexpected TCP socket address %T", bound)
 	}
-	return &TCPListener{socket: socket{fd.File{File: file}}, addr: addr}, nil
+	return &TCPListener{file: fd.File{File: file}, addr: addr}, nil
 }
 
-func (l *TCPListener) Addr() net.Addr {
-	return &l.addr
-}
+func (l *TCPListener) Close() error { return l.file.Close() }
 
-func (l *TCPListener) AcceptTCP(ctx context.Context) (*TCPConn, error) {
+func (l *TCPListener) Addr() net.Addr { return &l.addr }
+
+func (l *TCPListener) Accept(ctx context.Context) (*TCPConn, error) {
 	conn, err := l.file.Accept(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &TCPConn{socket{conn}}, nil
+	return &TCPConn{file: conn}, nil
 }

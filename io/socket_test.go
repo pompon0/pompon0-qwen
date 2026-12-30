@@ -46,11 +46,11 @@ func TestTCPListenerCancellationKeepsOriginalOpen(t *testing.T) {
 	defer listener.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
-	if conn, err := listener.AcceptTCP(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if conn, err := listener.Accept(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		if conn != nil {
 			conn.Close()
 		}
-		t.Fatalf("AcceptTCP without a peer returned %v", err)
+		t.Fatalf("Accept without a peer returned %v", err)
 	}
 
 	ctx, cancel = context.WithTimeout(t.Context(), time.Second)
@@ -61,7 +61,7 @@ func TestTCPListenerCancellationKeepsOriginalOpen(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	conn, err := listener.AcceptTCP(ctx)
+	conn, err := listener.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +131,7 @@ func TestUnixMsgTransfersCloseOnExecFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	peer, err := listener.AcceptUnix(ctx)
+	peer, err := listener.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,16 +142,16 @@ func TestUnixMsgTransfersCloseOnExecFiles(t *testing.T) {
 	}
 	defer file.Close()
 	rights := unix.UnixRights(int(file.Fd()))
-	n, oobn, err := conn.WriteMsgUnix(ctx, []byte{1}, rights, utils.None[net.UnixAddr]())
+	n, oobn, err := conn.WriteMsg(ctx, []byte{1}, rights, utils.None[net.UnixAddr]())
 	runtime.KeepAlive(file)
 	if n != 1 || oobn != len(rights) || err != nil {
-		t.Fatalf("WriteMsgUnix returned %d, %d, %v", n, oobn, err)
+		t.Fatalf("WriteMsg returned %d, %d, %v", n, oobn, err)
 	}
 	var data [1]byte
 	control := make([]byte, unix.CmsgSpace(4))
-	n, oobn, _, _, err = peer.ReadMsgUnix(ctx, data[:], control)
+	n, oobn, _, _, err = peer.ReadMsg(ctx, data[:], control)
 	if err != nil || n != 1 || data[0] != 1 {
-		t.Fatalf("ReadMsgUnix returned %d, %v, data %v", n, err, data)
+		t.Fatalf("ReadMsg returned %d, %v, data %v", n, err, data)
 	}
 	messages, err := unix.ParseSocketControlMessage(control[:oobn])
 	if err != nil || len(messages) != 1 {
@@ -182,7 +182,7 @@ func TestUnixListenerAcceptsSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer peer.Close()
-	conn, err := listener.AcceptUnix(ctx)
+	conn, err := listener.Accept(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,14 +225,14 @@ func TestUnixDatagramAddresses(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer dst.Close()
-	if n, err := src.WriteToUnix(ctx, []byte{12}, receiver); n != 1 || err != nil {
-		t.Fatalf("WriteToUnix returned %d, %v", n, err)
+	if n, err := src.WriteTo(ctx, []byte{12}, receiver); n != 1 || err != nil {
+		t.Fatalf("WriteTo returned %d, %v", n, err)
 	}
 	var data [1]byte
-	n, from, err := dst.ReadFromUnix(ctx, data[:])
+	n, from, err := dst.ReadFrom(ctx, data[:])
 	address, ok := from.Get()
 	if err != nil || n != 1 || data[0] != 12 || !ok || address != sender {
-		t.Fatalf("ReadFromUnix returned %d, %v, %v, data %v", n, address, err, data)
+		t.Fatalf("ReadFrom returned %d, %v, %v, data %v", n, address, err, data)
 	}
 }
 
@@ -287,12 +287,12 @@ func TestDialTCPBindsLocalAddress(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer conn.Close()
-			peer, err := listener.AcceptTCP(ctx)
+			peer, err := listener.Accept(ctx)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer peer.Close()
-			raw, err := peer.SyscallConn()
+			raw, err := peer.file.SyscallConn()
 			if err != nil {
 				t.Fatal(err)
 			}

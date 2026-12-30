@@ -18,7 +18,7 @@ import (
 
 // UnixConn owns a Unix socket and exposes cancellable byte and message I/O.
 type UnixConn struct {
-	socket
+	file      fd.File
 	network   string
 	connected bool
 }
@@ -48,7 +48,7 @@ func DialUnix(ctx context.Context, network string, local utils.Option[net.UnixAd
 	if err != nil {
 		return nil, fmt.Errorf("DialUnix(%s): %w", remote.Name, err)
 	}
-	return &UnixConn{socket: socket{fd.File{File: file}}, network: network, connected: true}, nil
+	return &UnixConn{file: fd.File{File: file}, network: network, connected: true}, nil
 }
 
 // WrapUnixConn copies an existing standard Unix socket to an independently
@@ -58,7 +58,11 @@ func WrapUnixConn(conn *net.UnixConn) (*UnixConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("File(unix socket): %w", err)
 	}
-	return &UnixConn{socket: socket{fd.File{File: file}}, network: conn.LocalAddr().Network(), connected: conn.RemoteAddr() != nil}, nil
+	return &UnixConn{file: fd.File{File: file}, network: conn.LocalAddr().Network(), connected: conn.RemoteAddr() != nil}, nil
+}
+
+func (c *UnixConn) Close() error {
+	return c.file.Close()
 }
 
 func (c *UnixConn) Read(ctx context.Context, data []byte) (int, error) {
@@ -69,7 +73,7 @@ func (c *UnixConn) Write(ctx context.Context, data []byte) (int, error) {
 	return c.file.Write(ctx, data, c.network == "unix")
 }
 
-func (c *UnixConn) ReadFromUnix(ctx context.Context, data []byte) (int, utils.Option[net.UnixAddr], error) {
+func (c *UnixConn) ReadFrom(ctx context.Context, data []byte) (int, utils.Option[net.UnixAddr], error) {
 	var n int
 	var from unix.Sockaddr
 	err := c.file.Operate(ctx, fd.ReadReady, func(fd int) error {
@@ -86,7 +90,7 @@ func (c *UnixConn) ReadFromUnix(ctx context.Context, data []byte) (int, utils.Op
 	return n, unixAddress(from, c.network), err
 }
 
-func (c *UnixConn) ReadMsgUnix(ctx context.Context, data, control []byte) (n, oobn, flags int, from utils.Option[net.UnixAddr], err error) {
+func (c *UnixConn) ReadMsg(ctx context.Context, data, control []byte) (n, oobn, flags int, from utils.Option[net.UnixAddr], err error) {
 	var address syscall.Sockaddr
 	err = c.file.Operate(ctx, fd.ReadReady, func(fd int) error {
 		var err error
@@ -106,15 +110,15 @@ func (c *UnixConn) ReadMsgUnix(ctx context.Context, data, control []byte) (n, oo
 	return n, oobn, flags, from, err
 }
 
-func (c *UnixConn) WriteToUnix(ctx context.Context, data []byte, to net.UnixAddr) (int, error) {
+func (c *UnixConn) WriteTo(ctx context.Context, data []byte, to net.UnixAddr) (int, error) {
 	if c.connected {
 		return 0, net.ErrWriteToConnected
 	}
-	n, _, err := c.WriteMsgUnix(ctx, data, nil, utils.Some(to))
+	n, _, err := c.WriteMsg(ctx, data, nil, utils.Some(to))
 	return n, err
 }
 
-func (c *UnixConn) WriteMsgUnix(ctx context.Context, data, control []byte, to utils.Option[net.UnixAddr]) (n, oobn int, err error) {
+func (c *UnixConn) WriteMsg(ctx context.Context, data, control []byte, to utils.Option[net.UnixAddr]) (n, oobn int, err error) {
 	if c.network == "unixgram" && c.connected {
 		return 0, 0, net.ErrWriteToConnected
 	}
@@ -146,7 +150,7 @@ func unixAddress(address unix.Sockaddr, network string) utils.Option[net.UnixAdd
 
 // UnixListener owns a Unix socket and exposes cancellable accepts.
 type UnixListener struct {
-	socket
+	file       fd.File
 	addr       net.UnixAddr
 	unlinkPath string
 	unlink     sync.Once
@@ -184,7 +188,7 @@ func ListenUnix(network string, local net.UnixAddr) (*UnixListener, error) {
 	if err != nil {
 		return nil, fmt.Errorf("ListenUnix(%s): %w", local.Name, err)
 	}
-	return &UnixListener{socket: socket{fd.File{File: file}}, addr: local, unlinkPath: unlinkPath}, nil
+	return &UnixListener{file: fd.File{File: file}, addr: local, unlinkPath: unlinkPath}, nil
 }
 
 func (l *UnixListener) Addr() net.Addr {
@@ -202,13 +206,13 @@ func (l *UnixListener) Close() error {
 			unlinkErr = fmt.Errorf("Unlink(%s): %w", l.unlinkPath, err)
 		}
 	})
-	return errors.Join(unlinkErr, l.socket.Close())
+	return errors.Join(unlinkErr, l.file.Close())
 }
 
-func (l *UnixListener) AcceptUnix(ctx context.Context) (*UnixConn, error) {
+func (l *UnixListener) Accept(ctx context.Context) (*UnixConn, error) {
 	conn, err := l.file.Accept(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &UnixConn{socket: socket{conn}, network: l.addr.Net, connected: true}, nil
+	return &UnixConn{file: conn, network: l.addr.Net, connected: true}, nil
 }

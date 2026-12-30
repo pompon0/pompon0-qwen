@@ -37,7 +37,7 @@ func (f File) Operate(ctx context.Context, readiness Readiness, attempt func(int
 	}
 	op := operation{duplicate: -1}
 	retry := func(fd int) error { return retryInterrupted(ctx, fd, attempt) }
-	err := controlFile(f.File, func(fd uintptr) { op.run(fd, retry) })
+	err := control(f.File, func(fd uintptr) { op.run(fd, retry) })
 	return op.finish(ctx, err, readiness, retry)
 }
 
@@ -83,7 +83,7 @@ func (op operation) finish(ctx context.Context, controlErr error, readiness Read
 
 // Keep SyscallConn next to Control so the compiler can see the concrete
 // RawConn implementation and keep the callback on the stack.
-func controlFile(source *os.File, operation func(uintptr)) error {
+func control(source *os.File, operation func(uintptr)) error {
 	raw, err := source.SyscallConn()
 	if err != nil {
 		return fmt.Errorf("SyscallConn(): %w", err)
