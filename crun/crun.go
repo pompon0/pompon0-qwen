@@ -18,13 +18,14 @@ import (
 
 	"github.com/moby/profiles/seccomp"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/pompon0/pompon0-qwen/internal/entrypoint"
+	"github.com/pompon0/pompon0-qwen/sysctl"
 	"github.com/pompon0/pompon0-qwen/terminal"
+	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
+	"github.com/pompon0/pompon0-qwen/utils/scope"
 )
-
-// SeccompProfile is the containers-common profile used for the workload.
-const SeccompProfile utils.AbsPath = "/usr/share/containers/seccomp.json"
 
 const (
 	crunContainerID = "qwen-box" // Each run has its own runtime state directory.
@@ -54,9 +55,22 @@ type CrunConfig struct {
 	Files            []*os.File // Caller-owned files indexed by container descriptor.
 }
 
+// RunEntrypoint preserves the startup listener as FD 3 and forwards shutdown.
+func (config *CrunConfig) RunEntrypoint(ctx context.Context, call entrypoint.Call) error {
+	invocationConfig := *config
+	invocationConfig.Environment = make(map[string]string, len(config.Environment)+1)
+	maps.Copy(invocationConfig.Environment, config.Environment)
+	invocationConfig.Environment[call.EnvVar.Name] = call.EnvVar.Value
+	return invocationConfig.runWithInternalFiles(ctx, []*os.File{call.File})
+}
+
 // Run starts the workload in the configured network namespace and waits for cleanup.
 // crun requires effective UID 0 in the launcher-created setup user namespace.
 func (config *CrunConfig) Run(ctx context.Context) error {
+	return config.runWithInternalFiles(ctx, nil)
+}
+
+func (config *CrunConfig) runWithInternalFiles(ctx context.Context, invocationFiles []*os.File) error {
 	if uid := os.Geteuid(); uid != 0 {
 		return fmt.Errorf("CrunConfig.Run requires effective UID 0 in the setup user namespace, got %d", uid)
 	}
@@ -77,6 +91,12 @@ func (config *CrunConfig) Run(ctx context.Context) error {
 		}
 		hasTerminal = true
 	}
+	if len(invocationFiles) != 0 {
+		if len(preserved) != 0 {
+			return errors.New("pass entry point files through its invocation socket")
+		}
+		preserved = invocationFiles
+	}
 	if standardCount < len(streams) {
 		null, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
 		if err != nil {
@@ -90,8 +110,19 @@ func (config *CrunConfig) Run(ctx context.Context) error {
 	if !hasTerminal {
 		return config.run(ctx, streams, preserved)
 	}
-	return streams.WithRelay(ctx, terminal.TransportMode, func(ctx context.Context, relayed terminal.Terminal) error {
-		return config.run(ctx, relayed, preserved)
+	// Keep the PTY open while crun handles SIGTERM. Closing it during
+	// command cancellation can send SIGHUP to the container first.
+	return streams.WithRelay(context.WithoutCancel(ctx), terminal.TransportMode, func(relayCtx context.Context, relayed terminal.Terminal) error {
+		return scope.Run(relayCtx, func(relayCtx context.Context, s scope.Scope) error {
+			commandCtx, cancel := context.WithCancelCause(ctx)
+			defer cancel(nil)
+			s.SpawnBg(func() error {
+				<-relayCtx.Done()
+				cancel(context.Cause(relayCtx))
+				return nil
+			})
+			return config.run(commandCtx, relayed, preserved)
+		})
 	})
 }
 
@@ -105,42 +136,66 @@ func (config *CrunConfig) run(ctx context.Context, standard terminal.Terminal, p
 		return errors.Join(fmt.Errorf("ResolveAbsPath(crun bundle): %w", err), os.RemoveAll(path))
 	}
 	stateDir := directory.Join("state")
-	cleanupContainer := false
+	keepBundle := false
 	defer func() {
-		// If removal fails, keep the state directory so the container can still be found.
-		if cleanupContainer {
-			if cleanupErr := config.remove(ctx, stateDir); cleanupErr != nil {
-				err = errors.Join(err, fmt.Errorf("remove container %s (state %s): %w", crunContainerID, stateDir, cleanupErr))
-				return
-			}
+		if keepBundle {
+			return
 		}
 		if cleanupErr := os.RemoveAll(path); cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("RemoveAll(crun bundle): %w", cleanupErr))
 		}
 	}()
-	if err := os.Mkdir(stateDir.String(), 0o700); err != nil {
+	if err := stateDir.Mkdir(0o700); err != nil {
 		return fmt.Errorf("Mkdir(crun state): %w", err)
 	}
+	return sysctl.WithProc(ctx, func(ctx context.Context, proc sysctl.Proc) (err error) {
+		process, err := config.start(ctx, directory, stateDir, standard, preserved, proc)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			// If removal fails, keep the state directory so the container can still be found.
+			if removeErr := config.remove(ctx, stateDir); removeErr != nil {
+				keepBundle = true
+				err = errors.Join(err, fmt.Errorf("remove container %s (state %s): %w", crunContainerID, stateDir, removeErr))
+			}
+		}()
+		processErr := process.Wait()
+		if ctx.Err() != nil && context.Cause(ctx) != entrypoint.ErrChildShutdown {
+			return ctx.Err()
+		}
+		return processErr
+	})
+}
+
+func (config *CrunConfig) start(ctx context.Context, directory, stateDir utils.AbsPath, standard terminal.Terminal, preserved []*os.File, proc sysctl.Proc) (*exec.Cmd, error) {
 	root := directory.Join("rootfs")
-	spec, err := config.spec(root)
+	spec, err := config.spec(root, proc)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	for path := range config.Mounts {
+		for _, mount := range proc.Mounts {
+			if path.Overlap(utils.AbsPath(mount.Destination)) {
+				return nil, fmt.Errorf("mount %s overlaps a reserved procfs path", path)
+			}
+		}
 	}
 	spec.Mounts, err = createRootFS(root, directory.Join("mount-sources"), config.Mounts, spec.Mounts)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	data, err := json.Marshal(spec)
 	if err != nil {
-		return fmt.Errorf("Marshal(OCI config): %w", err)
+		return nil, fmt.Errorf("Marshal(OCI config): %w", err)
 	}
 	if err := os.WriteFile(directory.Join("config.json").String(), data, 0o600); err != nil {
-		return fmt.Errorf("WriteFile(OCI config): %w", err)
+		return nil, fmt.Errorf("WriteFile(OCI config): %w", err)
 	}
 
 	runArgs := []string{"run", "--bundle", directory.String()}
 	if len(preserved) != 0 {
-		// Pass configuration separately from the workload's streams and terminal.
+		// Pass explicitly supplied descriptors above the workload's standard streams.
 		runArgs = append(runArgs, "--preserve-fds", strconv.Itoa(len(preserved)))
 	}
 	process := config.command(ctx, stateDir, append(runArgs, crunContainerID)...)
@@ -154,14 +209,9 @@ func (config *CrunConfig) run(ctx context.Context, standard terminal.Terminal, p
 	process.Cancel = func() error { return process.Process.Signal(syscall.SIGTERM) }
 	process.WaitDelay = shutdownTimeout
 	if err := config.NetNS.Start(process); err != nil {
-		return fmt.Errorf("NetNS.Start(crun run): %w", err)
+		return nil, fmt.Errorf("NetNS.Start(crun run): %w", err)
 	}
-	cleanupContainer = true
-	processErr := process.Wait()
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return processErr
+	return process, nil
 }
 
 // createRootFS builds the rootfs inside the private bundle and appends its bind mounts.
@@ -289,7 +339,7 @@ func (config *CrunConfig) remove(ctx context.Context, stateDir utils.AbsPath) er
 }
 
 // spec builds the OCI configuration for the generated root filesystem.
-func (config *CrunConfig) spec(root utils.AbsPath) (specs.Spec, error) {
+func (config *CrunConfig) spec(root utils.AbsPath, proc sysctl.Proc) (specs.Spec, error) {
 	if err := config.User.Verify(); err != nil {
 		return specs.Spec{}, fmt.Errorf("Verify(container user): %w", err)
 	}
@@ -314,7 +364,6 @@ func (config *CrunConfig) spec(root utils.AbsPath) (specs.Spec, error) {
 		// Hostname: "qwen-box",
 		// crun creates these mount points when applying the OCI configuration.
 		Mounts: []specs.Mount{
-			{Destination: "/proc", Type: "proc", Source: "proc", Options: []string{"nosuid", "noexec", "nodev"}},
 			{Destination: "/sys", Type: "sysfs", Source: "sysfs", Options: []string{"nosuid", "noexec", "nodev", "ro"}},
 			{Destination: "/sys/fs/cgroup", Type: "cgroup", Source: "cgroup", Options: []string{"nosuid", "noexec", "nodev", "ro"}},
 			{Destination: "/dev", Type: "tmpfs", Source: "tmpfs", Options: []string{"nosuid", "mode=0755", "size=64m"}},
@@ -332,20 +381,17 @@ func (config *CrunConfig) spec(root utils.AbsPath) (specs.Spec, error) {
 			// Inherit the prepared network namespace and cgroup membership.
 			Namespaces: []specs.LinuxNamespace{
 				{Type: specs.UserNamespace}, {Type: specs.MountNamespace},
-				{Type: specs.PIDNamespace}, {Type: specs.IPCNamespace}, {Type: specs.UTSNamespace},
+				proc.PIDNamespace, {Type: specs.IPCNamespace}, {Type: specs.UTSNamespace},
 				{Type: specs.CgroupNamespace},
 			},
-			MaskedPaths: []string{
-				"/proc/acpi", "/proc/asound", "/proc/kcore", "/proc/keys", "/proc/latency_stats",
-				"/proc/sched_debug", "/proc/scsi", "/proc/timer_list", "/proc/timer_stats",
-				"/sys/firmware", "/sys/devices/virtual/powercap",
-			},
-			ReadonlyPaths: []string{"/proc/bus", "/proc/fs", "/proc/irq", "/proc/sysrq-trigger"},
+			// The broker locks the procfs masks and read-only mounts before handing over the tree.
+			MaskedPaths: []string{"/sys/firmware", "/sys/devices/virtual/powercap"},
 		},
 	}
+	spec.Mounts = append(proc.Mounts[:], spec.Mounts...)
 	// Translate the distribution's containers-common profile to OCI seccomp
 	// rules for this architecture and the workload's empty capability set.
-	profile, err := SeccompProfile.ReadFile()
+	profile, err := tools.SeccompProfile.ReadFile()
 	if err != nil {
 		return specs.Spec{}, fmt.Errorf("ReadFile(seccomp profile): %w", err)
 	}

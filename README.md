@@ -6,6 +6,11 @@ Programs and libraries come from read-only host mounts. The launcher creates the
 network namespace. When network access is requested, it installs an nftables
 firewall and starts pasta before running crun.
 
+## Build from a checkout
+
+Run `go build -o qwen-box .` to build the executable and `go test ./...` to
+run the tests. The public command and internal modes all use this executable.
+
 ## Arch Linux package
 
 The planned AUR package is `qwen-box-git`. Its recipe is in
@@ -17,7 +22,8 @@ at `/usr/bin/qwen-box`. Pacman manages its sandbox dependencies, including
 crun 1.32 or later, Node.js 22 or later, and npm. Crun 1.32 fixes interactive
 terminal line endings. The launcher prepares Qwen Code with npm before
 starting the sandbox. Run as your ordinary user on a Linux kernel with user
-namespaces, nftables, `openat2`, and recursive read-only bind mounts. The launcher
+namespaces, nftables, `openat2`, recursive read-only bind mounts, the procfs
+`pidns=` option, and support for opening `pid_for_children` before PID 1 starts. The launcher
 maps the caller’s UID and GID to 0 in the setup user namespace because crun’s management
 path requires namespace root. `CrunConfig.Run` reports an error for any other effective
 UID. The OCI bundle maps those IDs back to the caller’s original UID and GID in
@@ -144,7 +150,7 @@ host home path.
 - The launcher generates DNS, hosts, and user/group files inside the temporary
   rootfs.
 - `/dev/net/tun` → sandbox `/dev/net/tun` as a writable device bind mount when present.
-- Launcher executable → `/opt/qwen-box`: read-only launcher and health-check.
+- Public executable → `/opt/qwen-box`: read-only entry point for nested runs.
 - Selected host npm cache entry → `/opt/qwen-code`: read-only package and dependencies.
 - `/tmp/qwen-box-crun-*/rootfs/` → `/`: a read-only skeleton in the OCI bundle.
 - Fresh tmpfs mounts → `/tmp` and `/run`: writable temporary storage,
@@ -201,7 +207,8 @@ interface. Loopback connections stay within the sandbox.
 
 The launcher registers its flags with `pflag` and uses the sole positional
 argument as the sandbox name.
-The launcher is mounted read-only inside every sandbox for health checks.
+The public `qwen-box` executable is mounted read-only inside every sandbox
+for nested runs.
 
 ## Isolation boundary
 
@@ -210,9 +217,11 @@ generated `/etc` files. Host `/usr`, including Node.js and npm, is mounted
 read-only. The project and shared sandbox home remain writable. The bundle
 creates private user, mount, PID, IPC, UTS, and cgroup namespaces and inherits the
 network namespace prepared by the launcher. It mounts the cgroup hierarchy read-only
-with the inherited cgroup as its root. qwen-box runs its internal init
-mode as PID 1. It starts the workload, forwards signals, and uses containerd’s
-Go reaper package to reap orphaned children and collect the workload’s exit status. The workload starts with empty capability
+with the inherited cgroup as its root. crun runs qwen-box in container-init
+mode as PID 1. Init starts the workload, forwards signals, and uses containerd’s
+Go reaper package to reap orphaned children and collect the workload’s exit
+status. Init sends that status in its reply, and the host command uses it as
+its own exit status. The workload starts with empty capability
 sets and `noNewPrivileges` enabled. It can create a child user namespace with
 its own network namespace and map its UID and GID there.
 
@@ -233,20 +242,47 @@ The generator renders `*.tmpl` files into the rootfs at their template paths
 without the suffix. The rootfs is read-only. Files that need write access or
 sit under another mount get their own bind mounts.
 
-crun creates the mount points for `/proc`, `/sys`, `/dev`, `/tmp`, and `/run`
-from the OCI configuration. It mounts fresh writable tmpfs filesystems at
+crun installs the prepared `/proc` tree and mounts `/sys`, `/dev`, `/tmp`, and
+`/run` from the OCI configuration. It mounts fresh writable tmpfs filesystems at
 `/tmp` and `/run` with `nosuid,nodev`. Those filesystems disappear when the
 container is removed.
 
-The outer launcher sends its UID, GID, and original arguments to the
-supervisor in a JSON request on FD 3. The supervisor starts in a child user
+Each launcher creates an empty child PID namespace. The outermost launcher
+prepares its own procfs directly and serves nested launchers through a Unix
+socket bind mounted at `/.qwen-box-proc.sock` in each container. A nested
+launcher sends its namespace descriptor to the broker. The broker checks that
+the namespace is a direct child of the caller's PID namespace and belongs to
+the caller's user namespace. Both paths use the same procfs setup. It mounts
+native procfs for the child, applies the proc masks, and covers the original
+`/proc/sys` with an empty read-only mount. A short-lived worker in a new user
+and mount namespace clones the tree with the masks locked in place.
+The launcher passes the staging path in the worker's JSON request and
+receives the mount descriptor over the same Unix socket connection.
+
+The outermost launcher prepares a sysctl tree with `/proc/sys/net` and read-only
+`/proc/sys/kernel/cap_last_cap`. Each nested launcher reuses its container's
+existing sysctl tree. The launcher recursively binds that tree over the
+broker's empty mount before starting crun. Crun joins the child PID namespace
+and starts container init as PID 1. This keeps procfs magic links working at
+their usual paths.
+
+The public command sends its UID, GID, and original arguments to the setup
+launcher in a JSON request. The launcher starts in a child user
 namespace, parses the arguments, resolves endpoints, and prepares Qwen and the
 root filesystem while using the host network. It passes the selected sandbox
-configuration and resolved firewall policy to container init on FD 3. Init
+configuration and resolved firewall policy to container init. Init
 runs the checks and builds the Qwen command, with standard input and the
-terminal available to the workload. Both processes use the same `--internal`
-entry point.
-Files it creates are owned by the caller on the host. The supervisor holds an
+terminal available to the workload. The parent passes an abstract Unix socket
+to the child, normally on FD 3. It sets `QWEN_BOX_SOCKET_FD` to the socket
+descriptor. The parent starts listening before launch, so connections can queue
+while the child starts. The child clears the variable and handles concurrent
+requests. When the parent finishes, it cancels the command's
+context, which sends SIGTERM. Each request names the handler by its Go package
+import path and type name.
+Both the request and reply send a one-byte marker with any associated file
+descriptors via `SCM_RIGHTS`, followed by a JSON value on the Unix stream.
+The procfs broker uses the same protocol over its named socket.
+Files the launcher creates are owned by the caller on the host. It holds an
 open descriptor for the sandbox network namespace and
 keeps the thread that created it alive until the supervisor exits so pasta can
 open its proc path.
@@ -274,7 +310,8 @@ for the IP families pasta configured. The supervisor then starts crun from a
 thread in the firewalled namespace and waits for it from the host network namespace.
 crun and Qwen share the firewalled network namespace.
 New network namespaces enable unprivileged ping sockets for their mapped
-GIDs when `/proc/sys` is writable. For a nested launch, the outer container
+GIDs through `/proc/sys/net`, whose settings follow the calling thread's
+network namespace. For a nested launch, the outer container
 provides the starting user and network namespaces labeled “Host” in the table.
 
 crun removes the container when the workload exits. The runner also attempts
@@ -378,8 +415,8 @@ status flags and file offset where applicable. crun’s launcher validates every
 descriptor it passes, including explicitly preserved FDs above stderr.
 Terminals are restricted to standard I/O. Other descriptor types, including
 sockets and PTY masters, are rejected pending security review. Qwen Box marks
-inherited FDs above stderr close-on-exec at startup and explicitly passes the
-internal configuration on FD 3. Init closes that FD after reading it. Preflight
+inherited FDs above stderr close-on-exec at startup. Init receives its
+configuration over the connection it accepts from the inherited listener. Preflight
 checks that the container’s `/dev/pts` has a different filesystem device ID
 from the host’s and that no terminal appears above stderr.
 
