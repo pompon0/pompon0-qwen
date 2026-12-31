@@ -60,6 +60,20 @@ func newFile(descriptor int) (*file, error) {
 	return entry, nil
 }
 
+// dupFile gives the caller an independently owned close-on-exec descriptor.
+func (f *file) dupFile(name string) (*os.File, error) {
+	var duplicate int
+	err := f.try(func(descriptor int) error {
+		var err error
+		duplicate, err = unix.FcntlInt(uintptr(descriptor), unix.F_DUPFD_CLOEXEC, 0)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("FcntlInt(F_DUPFD_CLOEXEC, %s): %w", name, err)
+	}
+	return os.NewFile(uintptr(duplicate), name), nil
+}
+
 // read reads bytes and optionally treats a zero-byte result as EOF.
 func (f *file) read(ctx context.Context, data []byte, zeroReadIsEOF bool) (int, error) {
 	if len(data) == 0 {
@@ -151,7 +165,8 @@ func (f *file) close() {
 }
 
 // operate attempts a nonblocking syscall and waits for readiness on EAGAIN.
-// The direction must belong to f. An EINTR result is retried immediately.
+// The direction must belong to f. Cancellation is checked before each call
+// to try, which retries EINTR immediately.
 // The attempt must retain any partial progress.
 // The descriptor is pinned during each attempt.
 func (f *file) operate(ctx context.Context, d *directionState, attempt func(int) error) error {
@@ -161,7 +176,10 @@ func (f *file) operate(ctx context.Context, d *directionState, attempt func(int)
 	defer func() { <-d.mu }()
 
 	for {
-		if err := f.try(ctx, attempt); err != unix.EAGAIN {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := f.try(attempt); err != unix.EAGAIN {
 			return err
 		}
 		if _, err := utils.Recv(ctx, d.ready); err != nil {
@@ -170,16 +188,13 @@ func (f *file) operate(ctx context.Context, d *directionState, attempt func(int)
 	}
 }
 
-func (f *file) try(ctx context.Context, attempt func(int) error) error {
+func (f *file) try(attempt func(int) error) error {
 	f.ioMu.RLock()
 	defer f.ioMu.RUnlock()
 	if f.closed {
 		return os.ErrClosed
 	}
 	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		if err := attempt(f.descriptor); err != unix.EINTR {
 			return err
 		}

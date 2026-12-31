@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	qio "github.com/pompon0/pompon0-qwen/io"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
 	"golang.org/x/sys/unix"
@@ -25,7 +26,7 @@ type alternateEcho struct{ echo }
 var echoEntrypoint = Register(echo{})
 var _ = Register(&alternateEcho{})
 
-func (echo) Handle(_ context.Context, request testMessage, files []*os.File) (testMessage, []*os.File, error) {
+func (echo) Handle(ctx context.Context, request testMessage, files []*os.File) (testMessage, []*os.File, error) {
 	if len(files) != 2 {
 		return testMessage{}, nil, fmt.Errorf("want two input files, got %d", len(files))
 	}
@@ -37,25 +38,28 @@ func (echo) Handle(_ context.Context, request testMessage, files []*os.File) (te
 		}
 		reply.Text += part
 	}
-	file, err := testJSONPipe(reply.Text)
+	file, err := testJSONPipe(ctx, reply.Text)
 	if err != nil {
 		return testMessage{}, nil, err
 	}
 	return reply, []*os.File{file}, nil
 }
 
-func testJSONPipe(value string) (*os.File, error) {
-	reader, writer, err := os.Pipe()
+func testJSONPipe(ctx context.Context, value string) (*os.File, error) {
+	data, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
 	}
-	err = json.NewEncoder(writer).Encode(value)
-	writer.Close()
+	reader, writer, err := qio.NewPipe()
 	if err != nil {
-		reader.Close()
 		return nil, err
 	}
-	return reader, nil
+	defer reader.Close()
+	defer writer.Close()
+	if _, err := writer.Write(ctx, append(data, '\n')); err != nil {
+		return nil, err
+	}
+	return reader.File()
 }
 
 func TestMain(m *testing.M) {
@@ -118,24 +122,36 @@ func (release) Handle(_ context.Context, _ releaseRequest, files []*os.File) (re
 func TestEntrypointServesConcurrentEndpoints(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	readyReader, readyWriter, err := os.Pipe()
+	readyReader, readyWriter, err := qio.NewPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer readyReader.Close()
 	defer readyWriter.Close()
-	releaseReader, releaseWriter, err := os.Pipe()
+	releaseReader, releaseWriter, err := qio.NewPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer releaseReader.Close()
 	defer releaseWriter.Close()
-	if err := readyReader.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	readyOutput, err := readyWriter.File()
+	if err != nil {
 		t.Fatal(err)
 	}
+	defer readyOutput.Close()
+	releaseInput, err := releaseReader.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseInput.Close()
+	releaseOutput, err := releaseWriter.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer releaseOutput.Close()
 
 	taskStarted := make(chan struct{})
-	err = WithChild(ctx, func(ctx context.Context, call Call) error {
+	err = withChild(ctx, func(ctx context.Context, call Call) error {
 		if _, _, err := utils.RecvOrClosed(ctx, taskStarted); err != nil {
 			return err
 		}
@@ -149,15 +165,15 @@ func TestEntrypointServesConcurrentEndpoints(t *testing.T) {
 		}
 		return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
 			s.Spawn(func() error {
-				_, files, err := waitEntrypoint.Call(ctx, child, waitRequest{}, []*os.File{readyWriter, releaseReader})
+				_, files, err := waitEntrypoint.Call(ctx, child, waitRequest{}, []*os.File{readyOutput, releaseInput})
 				closeFiles(files)
 				return err
 			})
 			var data [1]byte
-			if _, err := io.ReadFull(readyReader, data[:]); err != nil {
+			if _, err := readyReader.Read(ctx, data[:]); err != nil {
 				return err
 			}
-			_, files, err := releaseEntrypoint.Call(ctx, child, releaseRequest{}, []*os.File{releaseWriter})
+			_, files, err := releaseEntrypoint.Call(ctx, child, releaseRequest{}, []*os.File{releaseOutput})
 			closeFiles(files)
 			return err
 		})
@@ -171,7 +187,7 @@ func TestEntrypointTransfersJSONAndFiles(t *testing.T) {
 	var inputs []*os.File
 	defer func() { closeFiles(inputs) }()
 	for _, part := range []string{"second ", "third"} {
-		file, err := testJSONPipe(part)
+		file, err := testJSONPipe(t.Context(), part)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -183,8 +199,17 @@ func TestEntrypointTransfersJSONAndFiles(t *testing.T) {
 		}
 		if len(cmd.ExtraFiles) != 1 {
 			t.Errorf("inherited %d extra descriptors, want one socket", len(cmd.ExtraFiles))
-		} else if listening, err := unix.GetsockoptInt(int(cmd.ExtraFiles[0].Fd()), unix.SOL_SOCKET, unix.SO_ACCEPTCONN); err != nil || listening != 1 {
-			t.Errorf("socket should already be listening before launch: %d, %v", listening, err)
+		} else {
+			fd := cmd.ExtraFiles[0].Fd()
+			if listening, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_ACCEPTCONN); err != nil || listening != 1 {
+				t.Errorf("socket should already be listening before launch: %d, %v", listening, err)
+			}
+			if flags, err := unix.FcntlInt(fd, unix.F_GETFL, 0); err != nil || flags&unix.O_NONBLOCK == 0 {
+				t.Errorf("listener duplicate should remain nonblocking: %d, %v", flags, err)
+			}
+			if flags, err := unix.FcntlInt(fd, unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+				t.Errorf("listener duplicate should be close-on-exec before launch: %d, %v", flags, err)
+			}
 		}
 		cmd.ExtraFiles = append([]*os.File{inputs[0]}, cmd.ExtraFiles...)
 		cmd.Env = append(cmd.Env, endpointEnvVar+"=4")

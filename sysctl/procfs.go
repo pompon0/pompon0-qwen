@@ -24,21 +24,59 @@ var procFSHide = []string{
 
 var procFSReadonly = []string{"bus", "fs", "irq", "sysrq-trigger"}
 
-// pidFD is an open descriptor that keeps a PID namespace alive.
-type pidFD int
+// pidNamespaceFD is an open descriptor that keeps a PID namespace alive.
+type pidNamespaceFD int
 
 // Close releases the descriptor's reference to the PID namespace.
-func (fd pidFD) Close() error {
+func (fd pidNamespaceFD) Close() error {
 	return unix.Close(int(fd))
+}
+
+// duplicateFile supplies a copy of the namespace descriptor for transfer.
+func (fd pidNamespaceFD) duplicateFile() (*os.File, error) {
+	duplicate, err := unix.FcntlInt(uintptr(fd), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("FcntlInt(F_DUPFD_CLOEXEC PID namespace): %w", err)
+	}
+	return os.NewFile(uintptr(duplicate), "child PID namespace"), nil
+}
+
+// verifyChildOf verifies that the namespace is a direct child of the given
+// process's PID namespace and is owned by that process's user namespace.
+func (fd pidNamespaceFD) verifyChildOf(peerPID int32) error {
+	kind, err := unix.IoctlRetInt(int(fd), unix.NS_GET_NSTYPE)
+	if err != nil || kind != unix.CLONE_NEWPID {
+		return errors.New("procfs broker requires a PID namespace descriptor")
+	}
+	for _, relation := range []struct {
+		name  string
+		ioctl uint
+	}{{"user", unix.NS_GET_USERNS}, {"pid", unix.NS_GET_PARENT}} {
+		related, err := unix.IoctlRetInt(int(fd), relation.ioctl)
+		if err != nil {
+			return fmt.Errorf("Ioctl(PID namespace %s): %w", relation.name, err)
+		}
+		path := fmt.Sprintf("/proc/%d/ns/%s", peerPID, relation.name)
+		var expected, actual unix.Stat_t
+		err = errors.Join(unix.Fstat(related, &actual), unix.Stat(path, &expected))
+		_ = unix.Close(related)
+		if err != nil {
+			return fmt.Errorf("Stat(PID namespace %s): %w", relation.name, err)
+		}
+		if actual.Dev != expected.Dev || actual.Ino != expected.Ino {
+			return fmt.Errorf("procfs broker PID namespace %s does not match peer", relation.name)
+		}
+	}
+	return nil
 }
 
 // newPID creates an empty child PID namespace and returns the descriptor
 // that keeps it alive. unshare changes only the calling thread's namespace for
 // future children. crun joins from another thread, so container init can be
 // the first process and receive PID 1.
-func newPID() (pidFD, error) {
+func newPID() (pidNamespaceFD, error) {
 	const threadNS utils.AbsPath = "/proc/thread-self/ns/pid_for_children"
-	return inLockedThread(func() (pidFD, error) {
+	return inLockedThread(func() (pidNamespaceFD, error) {
 		if err := unix.Unshare(unix.CLONE_NEWPID); err != nil {
 			return -1, fmt.Errorf("Unshare(child PID namespace): %w", err)
 		}
@@ -49,7 +87,7 @@ func newPID() (pidFD, error) {
 		if err != nil {
 			return -1, fmt.Errorf("Open(child PID namespace): %w", err)
 		}
-		return pidFD(fd), nil
+		return pidNamespaceFD(fd), nil
 	})
 }
 
@@ -78,14 +116,14 @@ func inLockedThread[R any](task func() (R, error)) (R, error) {
 
 // Path gives crun a path to the launcher's namespace descriptor that
 // still resolves after crun execs. The launcher must keep the descriptor open.
-func (pidNS pidFD) Path() utils.AbsPath {
+func (pidNS pidNamespaceFD) Path() utils.AbsPath {
 	return utils.AbsPath(fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), pidNS))
 }
 
 // newProcFS returns a detached native procfs mount for pidNS. The pidns mount option
 // lets the builder stay in its own PID namespace while setting up the tree.
 // Network sysctl lookup follows the calling thread's network namespace.
-func newProcFS(pidNS pidFD) (*os.File, error) {
+func newProcFS(pidNS pidNamespaceFD) (*os.File, error) {
 	fd, err := unix.Fsopen("proc", unix.FSOPEN_CLOEXEC)
 	if err != nil {
 		return nil, fmt.Errorf("Fsopen(proc): %w", err)
@@ -112,7 +150,7 @@ func newProcFS(pidNS pidFD) (*os.File, error) {
 // the broker's mount namespace into a less-privileged user namespace. That
 // copy locks the masks in place. Passing a detached mount FD would leave the
 // tree outside the namespace copy and the masks unlocked.
-func newLockedProcFS(ctx context.Context, pidNS pidFD) (_ *os.File, err error) {
+func newLockedProcFS(ctx context.Context, pidNS pidNamespaceFD) (_ *os.File, err error) {
 	// Track cleanup errors separately so ownership of a returned mount is
 	// clear even when tearing down the staging mounts fails.
 	var cleanupErr error

@@ -10,9 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/internal/unixconn"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
-	"github.com/pompon0/pompon0-qwen/utils/unixconn"
 	"golang.org/x/sys/unix"
 )
 
@@ -41,7 +41,7 @@ func hasBroker(path utils.AbsPath) (bool, error) {
 func withBroker(ctx context.Context, path utils.AbsPath, run func(context.Context) error) error {
 	return unixconn.WithServer(utils.Some(path), func(server *unixconn.Server[procAPI]) error {
 		return scope.Run(ctx, func(ctx context.Context, s scope.Scope) error {
-			s.SpawnBg(func() error { return server.Run(ctx, procMethod.Handler(handleProc)) })
+			s.SpawnBg(func() error { return utils.IgnoreCancel(server.Run(ctx, procMethod.Handler(handleProc))) })
 			return run(ctx)
 		})
 	})
@@ -72,13 +72,12 @@ func handleProc(ctx context.Context, peer unixconn.Peer, _ procReq, files []*os.
 
 // requestProc sends a child PID namespace descriptor to the inherited broker.
 // The caller owns the returned detached mount descriptor.
-func requestProc(ctx context.Context, pidNS pidFD) (*os.File, error) {
+func requestProc(ctx context.Context, pidNS pidNamespaceFD) (*os.File, error) {
 	return utils.WithTimeout1(ctx, procTimeout, func(ctx context.Context) (*os.File, error) {
-		fd, err := unix.FcntlInt(uintptr(pidNS), unix.F_DUPFD_CLOEXEC, 0)
+		file, err := pidNS.duplicateFile()
 		if err != nil {
-			return nil, fmt.Errorf("FcntlInt(F_DUPFD_CLOEXEC PID namespace): %w", err)
+			return nil, err
 		}
-		file := os.NewFile(uintptr(fd), "child PID namespace")
 		defer file.Close()
 		_, files, err := procMethod.Call(ctx, unixconn.PathAddr[procAPI](socketPath), procReq{}, []*os.File{file})
 		if err != nil {
@@ -88,10 +87,10 @@ func requestProc(ctx context.Context, pidNS pidFD) (*os.File, error) {
 	})
 }
 
-// verifyProcPeer returns target as a pidFD after checking that it refers to a
+// verifyProcPeer returns target as a pidNamespaceFD after checking that it refers to a
 // direct child PID namespace owned by the connecting launcher's user namespace.
 // The request names no broker paths. The caller retains ownership of target.
-func verifyProcPeer(peer unixconn.Peer, target int) (pidFD, error) {
+func verifyProcPeer(peer unixconn.Peer, target int) (pidNamespaceFD, error) {
 	credentials, pidfd, err := peer.Process()
 	if err != nil {
 		return -1, fmt.Errorf("Process(procfs broker peer): %w", err)
@@ -100,38 +99,19 @@ func verifyProcPeer(peer unixconn.Peer, target int) (pidFD, error) {
 	if credentials.Pid <= 0 || credentials.Uid != uint32(os.Geteuid()) || credentials.Gid != uint32(os.Getegid()) {
 		return -1, errors.New("procfs broker peer has unexpected credentials")
 	}
-	kind, err := unix.IoctlRetInt(target, unix.NS_GET_NSTYPE)
-	if err != nil || kind != unix.CLONE_NEWPID {
-		return -1, errors.New("procfs broker requires a PID namespace descriptor")
-	}
-	for _, relation := range []struct {
-		name  string
-		ioctl uint
-	}{{"user", unix.NS_GET_USERNS}, {"pid", unix.NS_GET_PARENT}} {
-		fd, err := unix.IoctlRetInt(target, relation.ioctl)
-		if err != nil {
-			return -1, fmt.Errorf("Ioctl(PID namespace %s): %w", relation.name, err)
-		}
-		path := fmt.Sprintf("/proc/%d/ns/%s", credentials.Pid, relation.name)
-		var expected, actual unix.Stat_t
-		err = errors.Join(unix.Fstat(fd, &actual), unix.Stat(path, &expected))
-		unix.Close(fd)
-		if err != nil {
-			return -1, fmt.Errorf("Stat(PID namespace %s): %w", relation.name, err)
-		}
-		if actual.Dev != expected.Dev || actual.Ino != expected.Ino {
-			return -1, fmt.Errorf("procfs broker PID namespace %s does not match peer", relation.name)
-		}
+	pidNS := pidNamespaceFD(target)
+	if err := pidNS.verifyChildOf(credentials.Pid); err != nil {
+		return -1, err
 	}
 	// A live peer pins its numeric PID across the proc lookups above.
-	ready, err := unix.Poll([]unix.PollFd{{Fd: int32(pidfd.Fd()), Events: unix.POLLIN}}, 0)
+	exited, err := pidfd.Exited()
 	if err != nil {
-		return -1, fmt.Errorf("Poll(procfs broker peer): %w", err)
+		return -1, fmt.Errorf("Exited(procfs broker peer): %w", err)
 	}
-	if ready != 0 {
+	if exited {
 		return -1, errors.New("procfs broker peer exited")
 	}
-	return pidFD(target), nil
+	return pidNS, nil
 }
 
 // procMount consumes the single descriptor returned by the worker or broker.

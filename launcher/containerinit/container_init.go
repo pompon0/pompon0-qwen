@@ -28,14 +28,9 @@ func (container) Handle(ctx context.Context, request config.Request, _ []*os.Fil
 	if err := request.Verify(); err != nil {
 		return config.Response{}, nil, fmt.Errorf("Verify(container request): %w", err)
 	}
-	status, err := run(ctx, request)
-	return config.Response{ExitCode: status}, nil, err
-}
-
-func run(ctx context.Context, request config.Request) (int, error) {
 	syscall.Umask(0o077)
 	if os.Getpid() != 1 {
-		return 0, fmt.Errorf("container init requires PID 1")
+		return config.Response{}, nil, fmt.Errorf("container init requires PID 1")
 	}
 	session := request.Session
 	entryPoint := config.InstallPath.Join(session.EntryPoint)
@@ -61,9 +56,10 @@ func run(ctx context.Context, request config.Request) (int, error) {
 		workload = append([]string{health.node.String(), entryPoint.String()}, flags...)
 		return nil
 	}); err != nil {
-		return 0, err
+		return config.Response{}, nil, err
 	}
-	return RunProcess(ctx, workload, request.DryRun)
+	status, err := RunProcess(ctx, workload, request.DryRun)
+	return config.Response{ExitCode: status}, nil, err
 }
 
 // executeWorkload starts the configured command, forwards signals, and reaps children.

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/pompon0/pompon0-qwen/firewall"
+	qio "github.com/pompon0/pompon0-qwen/io"
 	"github.com/pompon0/pompon0-qwen/launcher/containerinit/config"
 	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/tools"
@@ -289,12 +290,14 @@ func probeNetwork(ctx context.Context, policy firewall.Firewall) error {
 
 // probeTCP checks that a TCP connection can be established and closes it immediately.
 func probeTCP(ctx context.Context, address netip.AddrPort) error {
-	dialer := net.Dialer{Timeout: 8 * time.Second}
-	connection, err := dialer.DialContext(ctx, "tcp", address.String())
-	if err != nil {
-		return err
-	}
-	return connection.Close()
+	return utils.WithTimeout(ctx, 8*time.Second, func(ctx context.Context) error {
+		connection, err := qio.DialTCP(ctx, "tcp", utils.None[net.TCPAddr](), *net.TCPAddrFromAddrPort(address))
+		if err != nil {
+			return err
+		}
+		connection.Close()
+		return nil
+	})
 }
 
 // ProbeEgress expects every blocked destination to be rejected and, if allowed

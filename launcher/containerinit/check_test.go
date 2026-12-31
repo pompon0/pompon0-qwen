@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"testing"
 
+	qio "github.com/pompon0/pompon0-qwen/io"
 	"github.com/pompon0/pompon0-qwen/terminal"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"golang.org/x/sys/unix"
@@ -93,7 +94,7 @@ func TestVerifyTerminalIsolationRejectsSharedDevpts(t *testing.T) {
 }
 
 func TestProbeEgress(t *testing.T) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	listener, err := qio.ListenTCP("tcp4", net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 
@@ -110,6 +111,44 @@ func (c *UnixConn) Close() {
 	c.file.close()
 }
 
+// CloseWrite shuts down the writing half of the connection.
+func (c *UnixConn) CloseWrite() error {
+	if err := c.file.try(func(descriptor int) error { return unix.Shutdown(descriptor, unix.SHUT_WR) }); err != nil {
+		return fmt.Errorf("Shutdown(SHUT_WR): %w", err)
+	}
+	return nil
+}
+
+// PeerCredentials returns the credentials recorded when the peer connected.
+func (c *UnixConn) PeerCredentials() (unix.Ucred, error) {
+	var credentials unix.Ucred
+	err := c.file.try(func(descriptor int) error {
+		cred, err := unix.GetsockoptUcred(descriptor, unix.SOL_SOCKET, unix.SO_PEERCRED)
+		if err == nil {
+			credentials = *cred
+		}
+		return err
+	})
+	if err != nil {
+		return unix.Ucred{}, fmt.Errorf("GetsockoptUcred(SO_PEERCRED): %w", err)
+	}
+	return credentials, nil
+}
+
+// PeerPID returns a PID descriptor for the connected peer, owned by the caller.
+func (c *UnixConn) PeerPID() (*PIDFD, error) {
+	var pidFD int
+	err := c.file.try(func(descriptor int) error {
+		var err error
+		pidFD, err = unix.GetsockoptInt(descriptor, unix.SOL_SOCKET, unix.SO_PEERPIDFD)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("GetsockoptInt(SO_PEERPIDFD): %w", err)
+	}
+	return &PIDFD{file: os.NewFile(uintptr(pidFD), "socket peer pidfd")}, nil
+}
+
 func (c *UnixConn) Read(ctx context.Context, data []byte) (int, error) {
 	return c.file.read(ctx, data, c.network != "unixgram")
 }
@@ -135,55 +174,75 @@ func (c *UnixConn) ReadFrom(ctx context.Context, data []byte) (int, utils.Option
 	return n, unixAddress(from, c.network), err
 }
 
-func (c *UnixConn) ReadMsg(ctx context.Context, data, control []byte) (n, oobn, flags int, from utils.Option[net.UnixAddr], err error) {
+// ReadMsg receives a message and up to maxFiles descriptors. The caller owns
+// the returned files. A zero limit rejects messages that include descriptors.
+func (c *UnixConn) ReadMsg(ctx context.Context, data []byte, maxFiles int) (n int, control UnixControl, flags int, from utils.Option[net.UnixAddr], err error) {
+	if maxFiles < 0 || maxFiles > MaxMessageFiles {
+		return 0, UnixControl{}, 0, from, fmt.Errorf("invalid Unix message file limit %d", maxFiles)
+	}
+	var ancillary []byte
+	if maxFiles != 0 {
+		ancillary = make([]byte, unix.CmsgSpace(4*maxFiles))
+	}
+	var oobn int
 	var address syscall.Sockaddr
 	err = c.file.operate(ctx, &c.file.readDirection, func(fd int) error {
 		var err error
 		// The standard decoder keeps its address buffer on the stack.
-		n, oobn, flags, address, err = syscall.Recvmsg(fd, data, control, unix.MSG_CMSG_CLOEXEC)
+		n, oobn, flags, address, err = syscall.Recvmsg(fd, data, ancillary, unix.MSG_CMSG_CLOEXEC)
 		n = max(n, 0)
 		return err
 	})
 	if err != nil {
-		err = fmt.Errorf("Recvmsg(): %w", err)
-	} else if n == 0 && len(data) != 0 && c.network != "unixgram" {
-		err = io.EOF
+		return n, UnixControl{}, flags, from, fmt.Errorf("Recvmsg(): %w", err)
 	}
 	if addr, ok := address.(*syscall.SockaddrUnix); ok && addr.Name != "" {
 		from = utils.Some(net.UnixAddr{Name: addr.Name, Net: c.network})
 	}
-	return n, oobn, flags, from, err
+	if oobn != 0 || flags&unix.MSG_CTRUNC != 0 {
+		control, err = decodeUnixControl(ancillary[:oobn], maxFiles, flags)
+	}
+	if err == nil && n == 0 && len(control.Files) == 0 && len(data) != 0 && c.network != "unixgram" {
+		err = io.EOF
+	}
+	return n, control, flags, from, err
 }
 
 func (c *UnixConn) WriteTo(ctx context.Context, data []byte, to net.UnixAddr) (int, error) {
 	if c.connected {
 		return 0, net.ErrWriteToConnected
 	}
-	n, _, err := c.WriteMsg(ctx, data, nil, utils.Some(to))
-	return n, err
+	return c.WriteMsg(ctx, data, UnixControl{}, utils.Some(to))
 }
 
-func (c *UnixConn) WriteMsg(ctx context.Context, data, control []byte, to utils.Option[net.UnixAddr]) (n, oobn int, err error) {
+// WriteMsg sends a message and borrows the files in control. The caller must
+// keep them open until WriteMsg returns.
+func (c *UnixConn) WriteMsg(ctx context.Context, data []byte, control UnixControl, to utils.Option[net.UnixAddr]) (n int, err error) {
 	if c.network == "unixgram" && c.connected {
-		return 0, 0, net.ErrWriteToConnected
+		return 0, net.ErrWriteToConnected
 	}
 	var address unix.Sockaddr
 	if to, ok := to.Get(); ok {
 		if to.Net != c.network {
-			return 0, 0, unix.EAFNOSUPPORT
+			return 0, unix.EAFNOSUPPORT
 		}
 		address = &unix.SockaddrUnix{Name: to.Name}
 	}
+	ancillary, err := control.encode()
+	if err != nil {
+		return 0, err
+	}
 	err = c.file.operate(ctx, &c.file.writeDirection, func(fd int) error {
 		var err error
-		n, err = unix.SendmsgN(fd, data, control, address, 0)
+		n, err = unix.SendmsgN(fd, data, ancillary, address, 0)
 		n = max(n, 0)
 		return err
 	})
+	runtime.KeepAlive(control.Files)
 	if err != nil {
-		return n, 0, fmt.Errorf("Sendmsg(): %w", err)
+		return n, fmt.Errorf("Sendmsg(): %w", err)
 	}
-	return n, len(control), nil
+	return n, nil
 }
 
 func unixAddress(address unix.Sockaddr, network string) utils.Option[net.UnixAddr] {
@@ -201,14 +260,14 @@ type UnixListener struct {
 	unlink     sync.Once
 }
 
-// UnixListenerFromFD duplicates a nonblocking Unix stream or sequenced-packet
-// listener. The caller retains ownership of the original descriptor and socket path.
-func UnixListenerFromFD(descriptor int) (*UnixListener, error) {
+// UnixListenerFromFD duplicates a nonblocking listener for network "unix" or
+// "unixpacket". The caller retains ownership of the original descriptor and socket path.
+func UnixListenerFromFD(network string, descriptor int) (*UnixListener, error) {
 	duplicate, err := duplicateNonblocking(descriptor)
 	if err != nil {
 		return nil, err
 	}
-	addr, err := unixListenerAddr(duplicate)
+	addr, err := unixListenerAddr(network, duplicate)
 	if err != nil {
 		_ = unix.Close(duplicate)
 		return nil, err
@@ -220,10 +279,13 @@ func UnixListenerFromFD(descriptor int) (*UnixListener, error) {
 	return &UnixListener{file: file, addr: addr}, nil
 }
 
-func unixListenerAddr(descriptor int) (net.UnixAddr, error) {
-	network, err := unixSocketNetwork(descriptor)
+func unixListenerAddr(network string, descriptor int) (net.UnixAddr, error) {
+	actual, err := unixSocketNetwork(descriptor)
 	if err != nil {
 		return net.UnixAddr{}, err
+	}
+	if actual != network {
+		return net.UnixAddr{}, fmt.Errorf("descriptor %d uses %s, expected %s: %w", descriptor, actual, network, unix.EPROTOTYPE)
 	}
 	listening, err := unix.GetsockoptInt(descriptor, unix.SOL_SOCKET, unix.SO_ACCEPTCONN)
 	if err != nil {
@@ -282,6 +344,24 @@ func ListenUnix(network string, local net.UnixAddr) (*UnixListener, error) {
 func (l *UnixListener) Addr() net.Addr {
 	addr := l.addr
 	return &addr
+}
+
+// File returns a nonblocking duplicate owned by the caller. The two
+// descriptors share file status flags. Keep O_NONBLOCK set.
+func (l *UnixListener) File() (*os.File, error) {
+	return l.file.dupFile("Unix listener")
+}
+
+// OwnerUID returns the UID of the listener socket, including for abstract sockets.
+func (l *UnixListener) OwnerUID() (uint32, error) {
+	var stat unix.Stat_t
+	err := l.file.try(func(descriptor int) error {
+		return unix.Fstat(descriptor, &stat)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("Fstat(Unix listener): %w", err)
+	}
+	return stat.Uid, nil
 }
 
 func (l *UnixListener) Close() {

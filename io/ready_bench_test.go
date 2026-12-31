@@ -248,12 +248,12 @@ func BenchmarkReadyIO(b *testing.B) {
 		benchmarkTransfers(b, "message", conn, peer, peer,
 			func(data []byte) (int, error) { n, _, _, _, err := conn.ReadMsgUnix(data, nil); return n, err },
 			func(data []byte) (int, error) {
-				n, _, _, _, err := wrappedConn.ReadMsg(ctx, data, nil)
+				n, _, _, _, err := wrappedConn.ReadMsg(ctx, data, 0)
 				return n, err
 			},
 			func(data []byte) (int, error) { n, _, err := conn.WriteMsgUnix(data, nil, nil); return n, err },
 			func(data []byte) (int, error) {
-				n, _, err := wrappedConn.WriteMsg(ctx, data, nil, utils.None[net.UnixAddr]())
+				n, err := wrappedConn.WriteMsg(ctx, data, qwenio.UnixControl{}, utils.None[net.UnixAddr]())
 				return n, err
 			})
 		b.Run("Accept/standard", func(b *testing.B) {

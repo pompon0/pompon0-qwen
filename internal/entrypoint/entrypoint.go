@@ -22,9 +22,9 @@ import (
 	"syscall"
 
 	"github.com/pompon0/pompon0-qwen/internal/process"
+	"github.com/pompon0/pompon0-qwen/internal/unixconn"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
-	"github.com/pompon0/pompon0-qwen/utils/unixconn"
 )
 
 const (
@@ -83,9 +83,9 @@ func closeFiles(files []*os.File) {
 	}
 }
 
-// WithChild starts a child that can handle concurrent calls to registered
+// withChild starts a child that can handle concurrent calls to registered
 // entrypoints. When task returns, it shuts down the listener and waits for the child.
-func WithChild(ctx context.Context, run Runner, task func(context.Context, Addr) error) error {
+func withChild(ctx context.Context, run Runner, task func(context.Context, Addr) error) error {
 	return unixconn.WithServer(utils.None[utils.AbsPath](), func(server *unixconn.Server[api]) error {
 		listener, err := server.File()
 		if err != nil {
@@ -99,7 +99,10 @@ func WithChild(ctx context.Context, run Runner, task func(context.Context, Addr)
 			defer stopRun(ErrChildShutdown)
 			s.SpawnBg(func() error {
 				defer s.Cancel(nil)
-				runErr = run(runCtx, Call{listener: listener})
+				runErr = run(runCtx, Call{
+					File:   listener,
+					EnvVar: EnvVar{Name: endpointEnvVar, Value: strconv.Itoa(listenerFD)},
+				})
 				if runErr == context.Canceled && context.Cause(runCtx) == ErrChildShutdown {
 					runErr = nil
 				}
@@ -134,7 +137,7 @@ func (entry Entrypoint[T, R]) Call(ctx context.Context, addr Addr, request T, fi
 func (entry Entrypoint[T, R]) Launch(ctx context.Context, request T, files []*os.File, run Runner) (R, []*os.File, error) {
 	var response R
 	var output []*os.File
-	err := WithChild(ctx, run, func(ctx context.Context, addr Addr) error {
+	err := withChild(ctx, run, func(ctx context.Context, addr Addr) error {
 		var err error
 		response, output, err = entry.Call(ctx, addr, request, files)
 		return err
@@ -194,22 +197,21 @@ func Register[T, R any, H Handler[T, R]](handler H) Entrypoint[T, R] {
 
 // Call supplies the listener and its environment marker for a runner.
 type Call struct {
-	listener *os.File
+	File   *os.File // Borrowed listener to pass as FD 3.
+	EnvVar EnvVar   // Identifies the inherited listener to the child.
 }
 
-// Files supplies the listener to inherit as FD 3.
-func (call Call) Files() []*os.File { return []*os.File{call.listener} }
-
-// Environment identifies the inherited listener when another runtime starts the binary.
-func (call Call) Environment() map[string]string {
-	return map[string]string{endpointEnvVar: strconv.Itoa(listenerFD)}
+// EnvVar is a single environment assignment.
+type EnvVar struct {
+	Name  string
+	Value string
 }
 
 // Command re-executes the current binary with the inherited listener.
 func (call Call) Command(ctx context.Context) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "/proc/self/exe")
-	cmd.Env = append(cmd.Environ(), endpointEnvVar+"="+strconv.Itoa(listenerFD))
-	cmd.ExtraFiles = call.Files()
+	cmd.Env = append(cmd.Environ(), call.EnvVar.Name+"="+call.EnvVar.Value)
+	cmd.ExtraFiles = []*os.File{call.File}
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	return cmd
 }
@@ -247,7 +249,7 @@ func run(ctx context.Context, value string) error {
 	}
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGTERM)
 	defer stop()
-	return unixconn.WithServerFromFD(int(fd), func(server *unixconn.Server[api]) error {
-		return server.Run(ctx, handlers...)
+	return unixconn.WithServerFromFD(int32(fd), func(server *unixconn.Server[api]) error {
+		return utils.IgnoreCancel(server.Run(ctx, handlers...))
 	})
 }

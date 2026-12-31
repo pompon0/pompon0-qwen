@@ -5,6 +5,7 @@ package io
 
 import (
 	"fmt"
+	"math"
 
 	"golang.org/x/sys/unix"
 )
@@ -12,6 +13,9 @@ import (
 // duplicateNonblocking keeps the caller's descriptor open and never changes
 // O_NONBLOCK, which is shared by the original and the duplicate.
 func duplicateNonblocking(descriptor int) (int, error) {
+	if descriptor < 0 || descriptor > math.MaxInt32 {
+		return -1, fmt.Errorf("invalid descriptor %d: %w", descriptor, unix.EBADF)
+	}
 	duplicate, err := unix.FcntlInt(uintptr(descriptor), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return -1, fmt.Errorf("FcntlInt(F_DUPFD_CLOEXEC): %w", err)

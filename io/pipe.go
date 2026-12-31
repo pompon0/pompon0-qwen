@@ -3,6 +3,7 @@ package io
 import (
 	"context"
 	"fmt"
+	"os"
 
 	"golang.org/x/sys/unix"
 )
@@ -57,6 +58,12 @@ func PipeFromFD(descriptor int) (Pipe, error) {
 
 func (p Pipe) Close() {
 	p.file.close()
+}
+
+// File returns a nonblocking duplicate owned by the caller. The two
+// descriptors share file status flags. Keep O_NONBLOCK set.
+func (p Pipe) File() (*os.File, error) {
+	return p.file.dupFile("pipe")
 }
 
 // Read reads up to len(data) bytes and waits for readiness until ctx is canceled.

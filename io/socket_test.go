@@ -7,7 +7,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 
@@ -130,30 +129,66 @@ func TestUnixMsgTransfersCloseOnExecFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	rights := unix.UnixRights(int(file.Fd()))
-	n, oobn, err := conn.WriteMsg(ctx, []byte{1}, rights, utils.None[net.UnixAddr]())
-	runtime.KeepAlive(file)
-	if n != 1 || oobn != len(rights) || err != nil {
-		t.Fatalf("WriteMsg returned %d, %d, %v", n, oobn, err)
+	n, err := conn.WriteMsg(ctx, []byte{1}, UnixControl{Files: []*os.File{file}}, utils.None[net.UnixAddr]())
+	if n != 1 || err != nil {
+		t.Fatalf("WriteMsg returned %d, %v", n, err)
 	}
 	var data [1]byte
-	control := make([]byte, unix.CmsgSpace(4))
-	n, oobn, _, _, err = peer.ReadMsg(ctx, data[:], control)
+	n, control, _, _, err := peer.ReadMsg(ctx, data[:], 1)
+	for _, file := range control.Files {
+		defer file.Close()
+	}
 	if err != nil || n != 1 || data[0] != 1 {
 		t.Fatalf("ReadMsg returned %d, %v, data %v", n, err, data)
 	}
-	messages, err := unix.ParseSocketControlMessage(control[:oobn])
-	if err != nil || len(messages) != 1 {
-		t.Fatalf("control messages: %v, %v", messages, err)
+	if len(control.Files) != 1 {
+		t.Fatalf("received %d files, want one", len(control.Files))
 	}
-	fds, err := unix.ParseUnixRights(&messages[0])
-	if err != nil || len(fds) != 1 {
-		t.Fatalf("received descriptors: %v, %v", fds, err)
-	}
-	defer unix.Close(fds[0])
-	flags, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETFD, 0)
+	flags, err := unix.FcntlInt(control.Files[0].Fd(), unix.F_GETFD, 0)
 	if err != nil || flags&unix.FD_CLOEXEC == 0 {
 		t.Fatalf("received FD flags: %d, %v", flags, err)
+	}
+}
+
+func TestUnixMsgClosesFilesOverReceiveLimit(t *testing.T) {
+	conn, peerFile := unixPair(t)
+	peer, err := UnixConnFromFD(int(peerFile.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+
+	reader, writer, err := NewPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	defer writer.Close()
+	output, err := writer.File()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer output.Close()
+	writer.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if _, err := conn.WriteMsg(ctx, []byte{1}, UnixControl{Files: []*os.File{output, output}}, utils.None[net.UnixAddr]()); err != nil {
+		t.Fatal(err)
+	}
+	if err := output.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var data [1]byte
+	_, control, _, _, err := peer.ReadMsg(ctx, data[:], 1)
+	for _, file := range control.Files {
+		defer file.Close()
+	}
+	if !errors.Is(err, unix.EMSGSIZE) || len(control.Files) != 0 {
+		t.Fatalf("ReadMsg returned %d files and %v, want EMSGSIZE with no files", len(control.Files), err)
+	}
+	if _, err := reader.Read(ctx, data[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("pipe still has a writer after rejecting the message: %v", err)
 	}
 }
 
@@ -394,20 +429,30 @@ func TestUnixListenerFromFD(t *testing.T) {
 			if err := unix.Bind(descriptor, &unix.SockaddrUnix{Name: path}); err != nil {
 				t.Fatal(err)
 			}
-			if listener, err := UnixListenerFromFD(descriptor); err == nil {
+			if listener, err := UnixListenerFromFD(network, descriptor); err == nil {
 				listener.Close()
 				t.Fatal("UnixListenerFromFD accepted a socket before listen")
 			}
 			if err := unix.Listen(descriptor, 1); err != nil {
 				t.Fatal(err)
 			}
-			first, err := UnixListenerFromFD(descriptor)
+			otherNetwork := "unix"
+			if network == otherNetwork {
+				otherNetwork = "unixpacket"
+			}
+			if listener, err := UnixListenerFromFD(otherNetwork, descriptor); !errors.Is(err, unix.EPROTOTYPE) {
+				if listener != nil {
+					listener.Close()
+				}
+				t.Fatalf("UnixListenerFromFD for %s returned %v, want EPROTOTYPE", otherNetwork, err)
+			}
+			first, err := UnixListenerFromFD(network, descriptor)
 			if err != nil {
 				t.Fatal(err)
 			}
 			first.Close()
 
-			listener, err := UnixListenerFromFD(descriptor)
+			listener, err := UnixListenerFromFD(network, descriptor)
 			if err != nil {
 				t.Fatal(err)
 			}

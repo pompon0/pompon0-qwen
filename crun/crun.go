@@ -60,8 +60,8 @@ func (config *CrunConfig) RunEntrypoint(ctx context.Context, call entrypoint.Cal
 	invocationConfig := *config
 	invocationConfig.Environment = make(map[string]string, len(config.Environment)+1)
 	maps.Copy(invocationConfig.Environment, config.Environment)
-	maps.Copy(invocationConfig.Environment, call.Environment())
-	return invocationConfig.runWithInternalFiles(ctx, call.Files())
+	invocationConfig.Environment[call.EnvVar.Name] = call.EnvVar.Value
+	return invocationConfig.runWithInternalFiles(ctx, []*os.File{call.File})
 }
 
 // Run starts the workload in the configured network namespace and waits for cleanup.
