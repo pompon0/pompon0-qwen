@@ -162,9 +162,19 @@ func verifyProcfsWorkload(t *testing.T) {
 	if err != nil || len(kernel) != 1 || kernel[0].Name() != "cap_last_cap" {
 		t.Fatalf("procfs kernel sysctls = %v, %v", kernel, err)
 	}
-	mask, err := os.Stat("/proc/kcore")
-	if err != nil || mask.Mode()&os.ModeCharDevice == 0 {
-		t.Fatalf("procfs kcore mask = %v, %v", mask, err)
+	var devNull unix.Stat_t
+	if err := unix.Stat(os.DevNull, &devNull); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"cmdline", "cpuinfo", "kcore", "meminfo", "schedstat", "stat", "uptime", "version"} {
+		var mask unix.Stat_t
+		err := unix.Stat("/proc/"+name, &mask)
+		if name != "kcore" && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || mask.Mode&unix.S_IFMT != unix.S_IFCHR || mask.Rdev != devNull.Rdev {
+			t.Fatalf("/proc/%s does not resolve to the /dev/null mask: mode %o, device %d, error %v", name, mask.Mode, mask.Rdev, err)
+		}
 	}
 	const pingRange utils.AbsPath = "/proc/sys/net/ipv4/ping_group_range"
 	data, err = pingRange.ReadFile()

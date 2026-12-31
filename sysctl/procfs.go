@@ -18,8 +18,9 @@ const (
 
 // The mask for sys stays underneath any sysctl tree the launcher attaches.
 var procFSHide = []string{
-	"acpi", "asound", "config.gz", "diskstats", "interrupts", "kcore", "keys",
-	"latency_stats", "sched_debug", "scsi", "sys", "timer_list", "timer_stats",
+	"acpi", "asound", "cmdline", "config.gz", "cpuinfo", "diskstats", "interrupts",
+	"kcore", "keys", "latency_stats", "meminfo", "sched_debug", "schedstat", "scsi",
+	"stat", "sys", "timer_list", "timer_stats", "uptime", "version",
 }
 
 var procFSReadonly = []string{"bus", "fs", "irq", "sysrq-trigger"}
