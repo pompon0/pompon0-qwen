@@ -259,6 +259,13 @@ and mount namespace clones the tree with the masks locked in place.
 The launcher passes the staging path in the worker's JSON request and
 receives the mount descriptor over the same Unix socket connection.
 
+Qwen Box deliberately leaves `/proc/stat` readable for now so software that
+parses it continues to work. In particular, Node.js can abort in `os.cpus()`
+when the file is empty. The file exposes host-wide CPU times, including per-core
+times, along with interrupt counts, context switches, forks, boot time, and
+counts of runnable or I/O-blocked tasks. Repeated reads can reveal changes in
+host activity.
+
 The outermost launcher prepares a sysctl tree with `/proc/sys/net` and read-only
 `/proc/sys/kernel/cap_last_cap`. Each nested launcher reuses its container's
 existing sysctl tree. The launcher recursively binds that tree over the

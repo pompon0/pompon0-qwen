@@ -193,7 +193,8 @@ func TestEntrypointTransfersJSONAndFiles(t *testing.T) {
 		}
 		inputs = append(inputs, file)
 	}
-	reply, files, err := echoEntrypoint.Run(t.Context(), testMessage{Text: "first "}, inputs, func(cmd *exec.Cmd) {
+	reply, files, err := echoEntrypoint.Launch(t.Context(), testMessage{Text: "first "}, inputs, func(ctx context.Context, call Call) error {
+		cmd := call.Command(ctx)
 		if !slices.Contains(cmd.Env, endpointEnvVar+"=3") {
 			t.Error("invocation environment does not identify listener FD 3")
 		}
@@ -214,6 +215,7 @@ func TestEntrypointTransfersJSONAndFiles(t *testing.T) {
 		cmd.ExtraFiles = append([]*os.File{inputs[0]}, cmd.ExtraFiles...)
 		cmd.Env = append(cmd.Env, endpointEnvVar+"=4")
 		cmd.Stderr = os.Stderr
+		return cmd.Run()
 	})
 	if err != nil {
 		t.Fatal(err)

@@ -17,10 +17,11 @@ const (
 )
 
 // The mask for sys stays underneath any sysctl tree the launcher attaches.
+// Keep /proc/stat readable for software such as Node.js that parses it.
 var procFSHide = []string{
 	"acpi", "asound", "cmdline", "config.gz", "cpuinfo", "diskstats", "interrupts",
 	"kcore", "keys", "latency_stats", "meminfo", "sched_debug", "schedstat", "scsi",
-	"stat", "sys", "timer_list", "timer_stats", "uptime", "version",
+	"sys", "timer_list", "timer_stats", "uptime", "version",
 }
 
 var procFSReadonly = []string{"bus", "fs", "irq", "sysrq-trigger"}

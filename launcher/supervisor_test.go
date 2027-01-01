@@ -300,6 +300,7 @@ if (process.argv[2] === "--version") {
 } else {
   if (process.ppid !== 1) throw new Error("Qwen workload must be a child of container init");
   if (process.env.QWEN_BOX_SOCKET_FD !== undefined) throw new Error("entry-point socket variable leaked to the workload");
+  if (require("node:os").cpus().length === 0) throw new Error("Qwen workload cannot read CPU information");
   const fs = require("node:fs");
   try {
     fs.readlinkSync("/proc/1/fd/3");

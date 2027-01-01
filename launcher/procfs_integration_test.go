@@ -166,7 +166,7 @@ func verifyProcfsWorkload(t *testing.T) {
 	if err := unix.Stat(os.DevNull, &devNull); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"cmdline", "cpuinfo", "kcore", "meminfo", "schedstat", "stat", "uptime", "version"} {
+	for _, name := range []string{"cmdline", "cpuinfo", "kcore", "meminfo", "schedstat", "uptime", "version"} {
 		var mask unix.Stat_t
 		err := unix.Stat("/proc/"+name, &mask)
 		if name != "kcore" && errors.Is(err, os.ErrNotExist) {
@@ -175,6 +175,10 @@ func verifyProcfsWorkload(t *testing.T) {
 		if err != nil || mask.Mode&unix.S_IFMT != unix.S_IFCHR || mask.Rdev != devNull.Rdev {
 			t.Fatalf("/proc/%s does not resolve to the /dev/null mask: mode %o, device %d, error %v", name, mask.Mode, mask.Rdev, err)
 		}
+	}
+	data, err = os.ReadFile("/proc/stat")
+	if err != nil || !strings.HasPrefix(string(data), "cpu ") {
+		t.Fatalf("/proc/stat must expose CPU statistics for runtime compatibility: %v", err)
 	}
 	const pingRange utils.AbsPath = "/proc/sys/net/ipv4/ping_group_range"
 	data, err = pingRange.ReadFile()

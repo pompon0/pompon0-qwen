@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"syscall"
 	"time"
 
+	"github.com/pompon0/pompon0-qwen/internal/entrypoint"
 	"github.com/pompon0/pompon0-qwen/internal/unixconn"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/scope"
@@ -130,7 +130,8 @@ func procMount(files []*os.File) (*os.File, error) {
 // private Unix socket, and the caller owns the returned descriptor.
 func lockProcFS(ctx context.Context, path utils.AbsPath) (*os.File, error) {
 	var output bytes.Buffer
-	_, files, err := mountTreeEntrypoint.Run(ctx, mountTreeRequest{Path: path}, nil, func(cmd *exec.Cmd) {
+	_, files, err := mountTreeEntrypoint.Launch(ctx, mountTreeRequest{Path: path}, nil, func(ctx context.Context, call entrypoint.Call) error {
+		cmd := call.Command(ctx)
 		// Inheriting the tree across a user namespace boundary locks the
 		// masks together. Cloning the tree directly in the broker would leave
 		// them detachable when the launcher attaches the returned mount.
@@ -140,6 +141,7 @@ func lockProcFS(ctx context.Context, path utils.AbsPath) (*os.File, error) {
 			GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getegid(), Size: 1}},
 		}
 		cmd.Stdout, cmd.Stderr = &output, &output
+		return cmd.Run()
 	})
 	if err != nil {
 		return nil, fmt.Errorf("run procfs mount worker: %w\n%s", err, output.Bytes())

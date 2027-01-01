@@ -150,18 +150,6 @@ func (entry Entrypoint[T, R]) Launch(ctx context.Context, request T, files []*os
 	return response, output, nil
 }
 
-// Run re-executes the current binary, applying any command configuration
-// before starting the child.
-func (entry Entrypoint[T, R]) Run(ctx context.Context, request T, files []*os.File, configure ...func(*exec.Cmd)) (R, []*os.File, error) {
-	return entry.Launch(ctx, request, files, func(ctx context.Context, call Call) error {
-		cmd := call.Command(ctx)
-		for _, apply := range configure {
-			apply(cmd)
-		}
-		return cmd.Run()
-	})
-}
-
 // Register registers a handler for JSON requests and
 // replies over a temporary Unix socket. The handler borrows its input files and transfers
 // ownership of its returned files to the dispatcher.

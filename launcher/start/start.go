@@ -55,12 +55,13 @@ func run(ctx context.Context, arguments []string) (int, error) {
 	for i, arg := range arguments {
 		args[i] = request.Argument(arg)
 	}
-	response, files, err := launcher.Entrypoint.Run(ctx, request.Launch{User: user, Arguments: args}, nil, func(cmd *exec.Cmd) {
+	response, files, err := launcher.Entrypoint.Launch(ctx, request.Launch{User: user, Arguments: args}, nil, func(ctx context.Context, call entrypoint.Call) error {
+		cmd := call.Command(ctx)
 		cmd.SysProcAttr = attrs
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 		// Leave time for the supervisor to reap crun and run its cleanup command.
 		cmd.WaitDelay = 40 * time.Second
+		return cmd.Run()
 	})
 	for _, file := range files {
 		file.Close()
