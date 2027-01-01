@@ -71,12 +71,8 @@ func run(ctx context.Context, launch request.Launch) (initconfig.Response, error
 	if err != nil {
 		return empty, err
 	}
-	log.Printf("preparing Qwen Code %s for sandbox %q", args.Version.String(), args.Sandbox)
-	installation, err := hostConfig.Tools().InstallNPMPackage(ctx, tools.NPMPackage{
-		Name:    "@qwen-code/qwen-code",
-		Bin:     "qwen",
-		Version: args.Version,
-	})
+	log.Printf("preparing %s %s for sandbox %q", selected.Harness, args.Version.String(), args.Sandbox)
+	installation, err := installHarness(ctx, hostConfig.Tools(), selected.Harness, args.Version)
 	if err != nil {
 		return empty, err
 	}
@@ -90,7 +86,7 @@ func run(ctx context.Context, launch request.Launch) (initconfig.Response, error
 		networkFirewall = utils.Some(policy)
 	}
 	streams := terminal.StdTerminal()
-	directory, err := os.MkdirTemp("/tmp", "qwen-box-health-check-")
+	directory, err := os.MkdirTemp("/tmp", "code-box-health-check-")
 	if err != nil {
 		return empty, fmt.Errorf("MkdirTemp(health check): %w", err)
 	}
@@ -201,11 +197,11 @@ type Args struct {
 // parseArgs reads launcher options and the sandbox name.
 func parseArgs(arguments []string) (Args, error) {
 	result := Args{Version: "latest"}
-	flags := pflag.NewFlagSet("qwen-box", pflag.ContinueOnError)
+	flags := pflag.NewFlagSet("code-box", pflag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	flags.Var(&result.Version, "qwen-version", "Qwen npm version or dist-tag")
+	flags.Var(&result.Version, "harness-version", "Harness npm version or dist-tag")
 	flags.BoolVarP(&result.Help, "help", "h", false, "Show launcher help")
-	flags.BoolVar(&result.DryRun, "dryrun", false, "Run startup checks without starting a Qwen session")
+	flags.BoolVar(&result.DryRun, "dryrun", false, "Run startup checks without starting a harness session")
 	if err := flags.Parse(arguments); err != nil {
 		return Args{}, fmt.Errorf("parse launcher flags: %w", err)
 	}
@@ -229,32 +225,36 @@ func parseArgs(arguments []string) (Args, error) {
 
 // printHelp writes general usage or help for --dryrun.
 func printHelp(output io.Writer, dryRun bool) error {
-	text := `Run Qwen Code in a rootless Linux sandbox from a Git repository.
+	text := `Run Qwen Code, Claude Code, or Codex in a rootless Linux sandbox from a Git repository.
 
 Usage:
-  qwen-box [options] SANDBOX
+  code-box [options] SANDBOX
 
 Options:
-  --qwen-version VERSION  Qwen npm version or dist-tag (default latest)
-  --dryrun                Run startup checks without starting a Qwen session
+  --harness-version VERSION  Harness npm version or dist-tag (default latest)
+  --dryrun                Run startup checks without starting a harness session
   -h, --help              Show launcher help
 
 Define each sandbox in ` + settings.DefaultPath + `. Its network list accepts
 public, private, all, and TCP/UDP host:port endpoints. Allow access to the configured endpoint.
 
 Requires crun 1.32 or later, pasta, the containers-common seccomp profile, Node.js 22 or later, and npm.
-npm prepares the selected Qwen version on the host before the sandbox starts.
-Each sandbox keeps its own writable home at ~/.cache/qwen-box/SANDBOX by default.
-Each sandbox requires an OpenAI-compatible endpoint. If model is omitted, the launcher selects the first model it lists.
+npm prepares the selected harness version on the host before the sandbox starts.
+Each sandbox keeps its own writable home at ~/.cache/code-box/SANDBOX by default.
+Set harness to qwen-code (default), claude-code, or codex.
+Set url to the API base URL and protocol to openai-chat-completions,
+openai-responses, or anthropic-messages. Qwen supports all three, Claude
+supports anthropic-messages, and Codex supports openai-responses.
+If model is omitted, the first listed model is used.
 Configuration and packaging: https://github.com/pompon0/pompon0-qwen#readme
 `
 	if dryRun {
-		text = `Usage: qwen-box [options] --dryrun SANDBOX
+		text = `Usage: code-box [options] --dryrun SANDBOX
 
 Check filesystem, privileges, and networking isolation inside a fresh sandbox.
-Run the selected Qwen version with Node.js.
+Run the selected harness version command.
 List models from the configured endpoint and check that the configured model is listed.
-Exit before launching the interactive Qwen session.
+Exit before launching the interactive harness session.
 Network probes follow the selected sandbox's configuration.
 `
 	}

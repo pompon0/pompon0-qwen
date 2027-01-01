@@ -217,7 +217,7 @@ func serve[API any](ctx context.Context, conn *qio.UnixConn, owner utils.Option[
 // WithServer opens a pathname listener, or a temporary abstract listener when
 // path is unset. Its address and listener are valid during f.
 func WithServer[API any](path utils.Option[utils.AbsPath], f func(*Server[API]) error) error {
-	address := net.UnixAddr{Name: "@qwen-box-" + rand.Text(), Net: "unix"}
+	address := net.UnixAddr{Name: "@code-box-" + rand.Text(), Net: "unix"}
 	if path, ok := path.Get(); ok {
 		address.Name = path.String()
 	}

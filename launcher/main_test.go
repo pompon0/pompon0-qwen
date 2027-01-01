@@ -124,7 +124,7 @@ func TestLauncherHelp(t *testing.T) {
 	if strings.Contains(output.String(), "--internal") {
 		t.Fatal("private protocol flags exposed in help")
 	}
-	for _, name := range []string{"qwen-box", "--dryrun", "--help", "--qwen-version", "settings.yaml"} {
+	for _, name := range []string{"code-box", "--dryrun", "--help", "--harness-version", "settings.yaml"} {
 		if !strings.Contains(output.String(), name) {
 			t.Errorf("help is missing %s", name)
 		}
@@ -134,26 +134,26 @@ func TestLauncherHelp(t *testing.T) {
 			t.Errorf("help advertises removed launcher flag %s", removed)
 		}
 	}
-	for _, misleading := range []string{"help for qwen-box", "[command] --help"} {
+	for _, misleading := range []string{"help for code-box", "[command] --help"} {
 		if strings.Contains(output.String(), misleading) {
 			t.Errorf("misleading launcher help: %s", output.String())
 		}
 	}
-	if !strings.Contains(output.String(), "Usage:\n  qwen-box [options] SANDBOX\n\nOptions:") {
+	if !strings.Contains(output.String(), "Usage:\n  code-box [options] SANDBOX\n\nOptions:") {
 		t.Errorf("unexpected launcher usage: %s", output.String())
 	}
 }
 
-func TestQwenVersionSelection(t *testing.T) {
+func TestHarnessVersionSelection(t *testing.T) {
 	for _, test := range []struct {
 		arguments []string
 		version   tools.NPMVersion
 		dryRun    bool
 	}{
 		{arguments: []string{"work"}, version: "latest"},
-		{arguments: []string{"--qwen-version", "0.26.1", "work"}, version: "0.26.1"},
-		{arguments: []string{"--qwen-version=nightly", "work"}, version: "nightly"},
-		{arguments: []string{"--qwen-version", "0.26.1", "--dryrun", "work"}, version: "0.26.1", dryRun: true},
+		{arguments: []string{"--harness-version", "0.26.1", "work"}, version: "0.26.1"},
+		{arguments: []string{"--harness-version=nightly", "work"}, version: "nightly"},
+		{arguments: []string{"--harness-version", "0.26.1", "--dryrun", "work"}, version: "0.26.1", dryRun: true},
 	} {
 		args, err := parseArgs(test.arguments)
 		if err != nil {
@@ -165,12 +165,12 @@ func TestQwenVersionSelection(t *testing.T) {
 	}
 }
 
-func TestRejectInvalidQwenVersions(t *testing.T) {
+func TestRejectInvalidHarnessVersions(t *testing.T) {
 	for _, arguments := range [][]string{
-		{"--qwen-version"}, {"--qwen-version="},
-		{"--qwen-version=file:/tmp/package", "qwen"},
-		{"--qwen-version=npm:other-package", "qwen"},
-		{"--qwen-version=../package", "qwen"},
+		{"--harness-version"}, {"--harness-version="},
+		{"--harness-version=file:/tmp/package", "qwen"},
+		{"--harness-version=npm:other-package", "qwen"},
+		{"--harness-version=../package", "qwen"},
 	} {
 		if _, err := parseArgs(arguments); err == nil {
 			t.Errorf("accepted invalid version arguments %v", arguments)

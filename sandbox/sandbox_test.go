@@ -40,7 +40,7 @@ func TestSandboxMounts(t *testing.T) {
 
 func TestEnvironmentAllowlist(t *testing.T) {
 	config := &Config{Home: "/container/home", Username: "sandbox-user"}
-	const unrelated = "QWEN_BOX_TEST_UNRELATED"
+	const unrelated = "CODE_BOX_TEST_UNRELATED"
 	for name, value := range map[string]string{
 		"HOME":    "/different-home",
 		"PATH":    "/untrusted",

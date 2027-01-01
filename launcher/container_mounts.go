@@ -8,7 +8,7 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils"
 )
 
-const sandboxLauncherPath utils.AbsPath = "/opt/qwen-box"
+const sandboxLauncherPath utils.AbsPath = "/opt/code-box"
 
 func launcherMount() (crun.Mount, error) {
 	executable, err := os.Executable()
@@ -17,7 +17,7 @@ func launcherMount() (crun.Mount, error) {
 	}
 	launcher, err := utils.ResolveAbsPath(executable)
 	if err != nil {
-		return crun.Mount{}, fmt.Errorf("ResolveAbsPath(qwen-box): %w", err)
+		return crun.Mount{}, fmt.Errorf("ResolveAbsPath(code-box): %w", err)
 	}
 	return crun.Mount{Host: utils.Some(launcher)}, nil
 }

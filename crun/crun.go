@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	crunContainerID = "qwen-box" // Each run has its own runtime state directory.
+	crunContainerID = "code-box" // Each run has its own runtime state directory.
 	controlTimeout  = 30 * time.Second
 	shutdownTimeout = 3 * time.Second
 )
@@ -127,7 +127,7 @@ func (config *CrunConfig) runWithInternalFiles(ctx context.Context, invocationFi
 }
 
 func (config *CrunConfig) run(ctx context.Context, standard terminal.Terminal, preserved []*os.File) (err error) {
-	path, err := os.MkdirTemp("/tmp", "qwen-box-crun-")
+	path, err := os.MkdirTemp("/tmp", "code-box-crun-")
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(crun bundle): %w", err)
 	}
@@ -361,7 +361,7 @@ func (config *CrunConfig) spec(root utils.AbsPath, proc sysctl.Proc) (specs.Spec
 		Process: process,
 		// A nested crun inherits the outer seccomp filter, which denies
 		// sethostname even in a new UTS namespace. Leave the inherited name.
-		// Hostname: "qwen-box",
+		// Hostname: "code-box",
 		// crun creates these mount points when applying the OCI configuration.
 		Mounts: []specs.Mount{
 			{Destination: "/sys", Type: "sysfs", Source: "sysfs", Options: []string{"nosuid", "noexec", "nodev", "ro"}},

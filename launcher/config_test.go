@@ -34,7 +34,7 @@ func TestWorkspaceMountsRejectsHomeSymlinkIntoProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(project.String(), cache.Join("qwen-box").String()); err != nil {
+	if err := os.Symlink(project.String(), cache.Join("code-box").String()); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home.String())
@@ -43,7 +43,7 @@ func TestWorkspaceMountsRejectsHomeSymlinkIntoProject(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	link := cache.Join("qwen-box")
+	link := cache.Join("code-box")
 	if _, err := workspaceMounts(config, link, nil); !errors.Is(err, unix.ELOOP) {
 		t.Fatalf("workspaceMounts() through an unresolved symlink = %v, want ELOOP", err)
 	}

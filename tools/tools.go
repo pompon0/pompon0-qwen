@@ -1,4 +1,4 @@
-// Package tools discovers and configures the external executables used by qwen-box.
+// Package tools discovers and configures the external executables used by code-box.
 package tools
 
 import (
@@ -17,7 +17,7 @@ import (
 const SeccompProfile utils.AbsPath = "/usr/share/containers/seccomp.json"
 
 // Tools holds verified executable paths. The read-only /usr mount preserves
-// these paths inside the sandbox for Qwen and the isolation probe.
+// these paths inside the sandbox for the harness and the isolation probe.
 type Tools struct {
 	Crun, Pasta, Node, NPM utils.AbsPath
 }

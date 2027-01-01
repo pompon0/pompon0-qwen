@@ -37,7 +37,7 @@ func WithProc(ctx context.Context, run func(context.Context, Proc) error) (err e
 	}
 	defer pidNS.Close()
 
-	temp, err := os.MkdirTemp("/tmp", "qwen-box-proc-")
+	temp, err := os.MkdirTemp("/tmp", "code-box-proc-")
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(procfs setup): %w", err)
 	}

@@ -18,7 +18,7 @@ import (
 
 const (
 	procTimeout               = 5 * time.Second
-	socketName                = ".qwen-box-proc.sock"
+	socketName                = ".code-box-proc.sock"
 	socketPath  utils.AbsPath = "/" + socketName
 )
 

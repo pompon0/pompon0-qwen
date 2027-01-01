@@ -1,4 +1,4 @@
-// Package entrypoint dispatches re-executed qwen-box processes.
+// Package entrypoint dispatches re-executed code-box processes.
 //
 // The launcher and mount worker execute /proc/self/exe. Container init executes
 // a read-only bind mount of the same file. On Linux, these processes can share
@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	endpointEnvVar = "QWEN_BOX_SOCKET_FD"
+	endpointEnvVar = "CODE_BOX_SOCKET_FD"
 	listenerFD     = 3
 )
 
@@ -204,7 +204,7 @@ func (call Call) Command(ctx context.Context) *exec.Cmd {
 	return cmd
 }
 
-// Run handles internal invocations when QWEN_BOX_SOCKET_FD identifies the listener.
+// Run handles internal invocations when CODE_BOX_SOCKET_FD identifies the listener.
 // It returns the exit status and whether it handled the invocation.
 func Run(ctx context.Context) (status int, handled bool) {
 	value, ok := os.LookupEnv(endpointEnvVar)

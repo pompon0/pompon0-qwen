@@ -1,6 +1,6 @@
-/qwen-box
+/code-box
 /bin/
 /packaging/aur/src/
 /packaging/aur/pkg/
-/packaging/aur/qwen-box/
+/packaging/aur/code-box/
 /packaging/aur/*.pkg.tar.*

@@ -3,15 +3,11 @@ package containerinit
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net"
-	"net/http"
 	"net/netip"
-	"net/url"
 	"os"
 	"os/exec"
 	"slices"
@@ -21,9 +17,7 @@ import (
 
 	"github.com/pompon0/pompon0-qwen/firewall"
 	qio "github.com/pompon0/pompon0-qwen/io"
-	"github.com/pompon0/pompon0-qwen/launcher/containerinit/config"
 	"github.com/pompon0/pompon0-qwen/terminal"
-	"github.com/pompon0/pompon0-qwen/tools"
 	"github.com/pompon0/pompon0-qwen/utils"
 	"github.com/pompon0/pompon0-qwen/utils/ns"
 	"golang.org/x/sys/unix"
@@ -34,89 +28,67 @@ type capabilityMask uint64
 
 var checkedCapabilities = [...]capabilityKind{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"}
 
-type healthCheckResult struct {
-	node   utils.AbsPath
-	models []string
-}
-
-// runHealthCheck checks sandbox isolation, tool startup, and network access, and returns the endpoint's model IDs.
-func runHealthCheck(ctx context.Context, session config.Session) (healthCheckResult, error) {
-	if _, err := os.Stat(session.Canary.String()); !errors.Is(err, os.ErrNotExist) {
+// checkSandbox checks filesystem, process, terminal, and network isolation.
+func checkSandbox(ctx context.Context, canary utils.AbsPath, launchDevpts terminal.FilesystemID, policy firewall.Firewall) error {
+	if _, err := os.Stat(canary.String()); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
-			return healthCheckResult{}, errors.New("FAIL: host canary visible")
+			return errors.New("FAIL: host canary visible")
 		}
-		return healthCheckResult{}, fmt.Errorf("check host canary: %w", err)
+		return fmt.Errorf("check host canary: %w", err)
 	}
 	log.Printf("host canary is hidden")
 
 	var filesystem unix.Statfs_t
 	if err := unix.Statfs("/usr", &filesystem); err != nil {
-		return healthCheckResult{}, fmt.Errorf("inspect /usr: %w", err)
+		return fmt.Errorf("inspect /usr: %w", err)
 	}
 	if filesystem.Flags&unix.ST_RDONLY == 0 {
-		return healthCheckResult{}, errors.New("FAIL: /usr is not read-only")
+		return errors.New("FAIL: /usr is not read-only")
 	}
 	log.Printf("system files are read-only at /usr")
 
 	if err := VerifyCapabilities(); err != nil {
-		return healthCheckResult{}, err
+		return err
 	}
 	log.Printf("all sandbox capability masks are empty")
 
-	if err := verifyTerminalIsolation(session.LaunchDevpts); err != nil {
-		return healthCheckResult{}, fmt.Errorf("verifyTerminalIsolation(): %w", err)
+	if err := verifyTerminalIsolation(launchDevpts); err != nil {
+		return fmt.Errorf("verifyTerminalIsolation(): %w", err)
 	}
 	log.Printf("sandbox terminal filesystem is isolated")
 
 	if err := ProbeNSCreation(ctx); err != nil {
-		return healthCheckResult{}, err
+		return err
 	}
 	log.Printf("child user and network namespaces work")
 
 	// The namespace probe needs to write the child's UID and GID maps. After
-	// it finishes, protect the reply socket before running any Qwen code.
+	// it finishes, protect the reply socket before running the harness.
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
-		return healthCheckResult{}, fmt.Errorf("Prctl(PR_SET_DUMPABLE): %w", err)
+		return fmt.Errorf("Prctl(PR_SET_DUMPABLE): %w", err)
 	}
 
 	cwd, err := utils.Getwd()
 	if err != nil {
-		return healthCheckResult{}, err
+		return err
 	}
 	home, err := utils.UserHomeDir()
 	if err != nil {
-		return healthCheckResult{}, err
+		return err
 	}
 	for _, path := range []utils.AbsPath{cwd, home} {
 		if err := ProbeWritableDirectory(path); err != nil {
-			return healthCheckResult{}, err
+			return err
 		}
 		log.Printf("directory %q is writable", path)
 	}
 
-	executables, err := tools.Discover(ctx)
-	if err != nil {
-		return healthCheckResult{}, fmt.Errorf("tools.Discover(): %w", err)
-	}
-	cmd := exec.CommandContext(ctx, executables.Node.String(), config.InstallPath.Join(session.EntryPoint).String(), "--version")
-	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return healthCheckResult{}, fmt.Errorf("check Qwen version: %w", err)
-	}
-	log.Printf("Qwen version command succeeded")
-
-	if err := probeNetwork(ctx, session.Policy); err != nil {
-		return healthCheckResult{}, err
+	if err := probeNetwork(ctx, policy); err != nil {
+		return err
 	}
 	log.Printf("network isolation checks passed")
 
-	selected := session.Selected
-	models, err := probeModels(ctx, selected.Endpoint, config.EffectiveAPIKey(selected.APIKey), selected.Model)
-	if err != nil {
-		return healthCheckResult{}, fmt.Errorf("probeModels(): %w", err)
-	}
-	log.Printf("model endpoint returned %d models %q", len(models), models)
-	return healthCheckResult{node: executables.Node, models: models}, nil
+	return nil
 }
 
 func verifyTerminalIsolation(launchDevpts terminal.FilesystemID) error {
@@ -141,60 +113,6 @@ func verifyTerminalIsolation(launchDevpts terminal.FilesystemID) error {
 		}
 	}
 	return nil
-}
-
-// probeModels lists models using the same API key as Qwen and checks for the configured model.
-func probeModels(ctx context.Context, endpoint string, key config.APIKey, configured utils.Option[string]) ([]string, error) {
-	target, err := config.ModelsURL(endpoint)
-	if err != nil {
-		return nil, err
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), http.NoBody)
-	if err != nil {
-		return nil, fmt.Errorf("NewRequestWithContext(models): %w", err)
-	}
-	request.Header.Set("Accept", "application/json")
-	request.Header.Set("Authorization", "Bearer "+string(key))
-	client := http.Client{
-		Timeout: 8 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	response, err := client.Do(request)
-	if err != nil {
-		// http.Client wraps transport errors with the full URL, which may contain a query token.
-		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			err = urlErr.Err
-		}
-		return nil, fmt.Errorf("GET models: %w", err)
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET models returned HTTP %d", response.StatusCode)
-	}
-	var list struct {
-		Data []struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(response.Body, 4<<20)).Decode(&list); err != nil {
-		return nil, fmt.Errorf("decode model list: %w", err)
-	}
-	if list.Data == nil {
-		return nil, errors.New("model list response is missing its data array")
-	}
-	models := make([]string, len(list.Data))
-	for i, model := range list.Data {
-		if model.ID == "" {
-			return nil, fmt.Errorf("model list entry %d has no ID", i)
-		}
-		models[i] = model.ID
-	}
-	if model, ok := configured.Get(); ok && !slices.Contains(models, model) {
-		return nil, fmt.Errorf("configured model %q is missing from the endpoint model list %q", model, models)
-	}
-	return models, nil
 }
 
 // VerifyCapabilities requires all five capability masks in /proc/self/status to be present and zero.
@@ -252,7 +170,7 @@ func ProbeNSCreation(ctx context.Context) error {
 
 // ProbeWritableDirectory probes write access with a temporary file.
 func ProbeWritableDirectory(path utils.AbsPath) error {
-	file, err := os.CreateTemp(path.String(), ".qwen-box-probe-*")
+	file, err := os.CreateTemp(path.String(), ".code-box-probe-*")
 	if err != nil {
 		return fmt.Errorf("check writable directory %s: %w", path, err)
 	}

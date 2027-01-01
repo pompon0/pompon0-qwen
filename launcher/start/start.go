@@ -1,4 +1,4 @@
-// Package start starts the setup launcher from the public qwen-box command.
+// Package start starts the setup launcher from the public code-box command.
 package start
 
 import (

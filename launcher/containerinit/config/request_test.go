@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pompon0/pompon0-qwen/endpoint"
 	"github.com/pompon0/pompon0-qwen/firewall"
 	"github.com/pompon0/pompon0-qwen/settings"
 	"github.com/pompon0/pompon0-qwen/utils"
@@ -40,7 +41,7 @@ func TestContainerConfigurationRoundTrip(t *testing.T) {
 			Canary: "/tmp/host-canary", EntryPoint: "bin/qwen",
 			LaunchDevpts: 123,
 			Selected: &settings.Sandbox{
-				Home: "/home/sandbox", Endpoint: "https://model.test/v1",
+				Harness: settings.QwenCode, Home: "/home/sandbox", Protocol: endpoint.OpenAIChatCompletions, URL: "https://model.test/v1",
 				Model: utils.Some("model-a"), APIKey: utils.Some("test-key"),
 				Network: settings.Network{AllowedPrivate: true, Endpoints: []tcp.HostPort{{Hostname: "model.test", Port: 443}}},
 			},

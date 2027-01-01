@@ -162,7 +162,7 @@ func newLockedProcFS(ctx context.Context, pidNS pidNamespaceFD) (_ *os.File, err
 			return nil, err
 		}
 		defer proc.Close()
-		temp, err := os.MkdirTemp("/tmp", "qwen-box-proc-tree-")
+		temp, err := os.MkdirTemp("/tmp", "code-box-proc-tree-")
 		if err != nil {
 			return nil, fmt.Errorf("MkdirTemp(procfs tree): %w", err)
 		}

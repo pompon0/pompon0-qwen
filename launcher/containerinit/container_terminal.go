@@ -10,9 +10,15 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// RunProcess runs the workload with a private PTY when an inherited
+// Workload describes the command and its additional environment assignments.
+type Workload struct {
+	Args []string
+	Env  []string
+}
+
+// Run starts the workload with a private PTY when an inherited
 // stream is a terminal.
-func RunProcess(ctx context.Context, workload []string, dryRun bool) (int, error) {
+func (workload Workload) Run(ctx context.Context) (int, error) {
 	upstream := terminal.StdTerminal()
 	discovered, err := upstream.Get()
 	if err != nil {
@@ -20,7 +26,7 @@ func RunProcess(ctx context.Context, workload []string, dryRun bool) (int, error
 	}
 	first, hasTerminal := discovered.Get()
 	if !hasTerminal {
-		return executeWorkload(ctx, workload, upstream, syscall.SysProcAttr{Setpgid: true}, dryRun)
+		return executeWorkload(ctx, workload, upstream, syscall.SysProcAttr{Setpgid: true})
 	}
 	upstreamFD := int(first.Fd())
 	childTerminalFD := slices.Index(upstream[:], first)
@@ -34,7 +40,7 @@ func RunProcess(ctx context.Context, workload []string, dryRun bool) (int, error
 		// Ctty refers to the child's stdio slot after exec maps its descriptors.
 		attributes := syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: childTerminalFD}
 		var err error
-		status, err = executeWorkload(ctx, workload, files, attributes, dryRun)
+		status, err = executeWorkload(ctx, workload, files, attributes)
 		return err
 	})
 	return status, err

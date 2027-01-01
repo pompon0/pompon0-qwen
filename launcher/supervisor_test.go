@@ -23,6 +23,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/pompon0/pompon0-qwen/crun"
+	"github.com/pompon0/pompon0-qwen/endpoint"
 	"github.com/pompon0/pompon0-qwen/internal/entrypoint"
 	"github.com/pompon0/pompon0-qwen/internal/process"
 	"github.com/pompon0/pompon0-qwen/launcher/containerinit"
@@ -175,12 +176,16 @@ func TestModelEndpointFixture(t *testing.T) {
 	if os.Getenv("QWEN_TEST_MODEL_ENDPOINT") != "1" {
 		return
 	}
+	var authorization string
+	if key := os.Getenv("CODE_BOX_TEST_MODEL_KEY"); key != "" {
+		authorization = "Bearer " + key
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
 			http.NotFound(w, r)
 			return
 		}
-		if r.Header.Get("Authorization") != "Bearer test-key" {
+		if r.Header.Get("Authorization") != authorization {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
@@ -193,10 +198,10 @@ func TestModelEndpointFixture(t *testing.T) {
 	}
 }
 
-func testModelEndpoint(t *testing.T, namespace ns.NetNS) string {
+func testModelEndpoint(t *testing.T, namespace ns.NetNS, key string) string {
 	t.Helper()
 	cmd := exec.Command("/proc/self/exe", "-test.run=^TestModelEndpointFixture$")
-	cmd.Env = append(os.Environ(), "QWEN_TEST_MODEL_ENDPOINT=1")
+	cmd.Env = append(os.Environ(), "QWEN_TEST_MODEL_ENDPOINT=1", "CODE_BOX_TEST_MODEL_KEY="+key)
 	cmd.Stderr = os.Stderr
 	input, err := cmd.StdinPipe()
 	if err != nil {
@@ -259,7 +264,10 @@ func runTestWorkload() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	status, err := containerinit.RunProcess(context.Background(), mapSlice(workload, func(arg request.Argument) string { return string(arg) }), false)
+	command := containerinit.Workload{
+		Args: mapSlice(workload, func(arg request.Argument) string { return string(arg) }),
+	}
+	status, err := command.Run(context.Background())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		if code, ok := process.ExitCode(err); ok {
@@ -284,7 +292,7 @@ func setContainerInput(config *crun.CrunConfig, input *os.File) {
 	}
 }
 
-func testContainerInit(t *testing.T, config *crun.CrunConfig, request initconfig.Request) initconfig.Request {
+func testContainerInit(t *testing.T, config *crun.CrunConfig, request initconfig.Request, protocol endpoint.Protocol) initconfig.Request {
 	t.Helper()
 	if _, err := tools.Discover(t.Context()); err != nil {
 		t.Skipf("health-check tools unavailable: %v", err)
@@ -293,13 +301,13 @@ func testContainerInit(t *testing.T, config *crun.CrunConfig, request initconfig
 	if err != nil {
 		t.Fatal(err)
 	}
-	const entryPoint = "qwen.js"
-	config.Mounts[initconfig.InstallPath.Join(entryPoint)] = crun.Mount{File: utils.Some([]byte(`
+	const entryPoint = "harness.js"
+	script := []byte(`#!/usr/bin/node
 if (process.argv[2] === "--version") {
-  console.log("test Qwen version");
+  console.log("test harness version");
 } else {
   if (process.ppid !== 1) throw new Error("Qwen workload must be a child of container init");
-  if (process.env.QWEN_BOX_SOCKET_FD !== undefined) throw new Error("entry-point socket variable leaked to the workload");
+  if (process.env.CODE_BOX_SOCKET_FD !== undefined) throw new Error("entry-point socket variable leaked to the workload");
   if (require("node:os").cpus().length === 0) throw new Error("Qwen workload cannot read CPU information");
   const fs = require("node:fs");
   try {
@@ -310,17 +318,39 @@ if (process.argv[2] === "--version") {
   }
   const args = process.argv.slice(2);
   fs.writeFileSync("workload-args", JSON.stringify(args));
+  if (process.env.ANTHROPIC_BASE_URL !== undefined) {
+    fs.writeFileSync("claude-env", JSON.stringify([process.env.ANTHROPIC_BASE_URL, process.env.ANTHROPIC_AUTH_TOKEN]));
+  }
+  if (process.env.CODE_BOX_CODEX_API_KEY !== undefined) {
+    fs.writeFileSync("codex-key", process.env.CODE_BOX_CODEX_API_KEY);
+  }
+  if (process.env.ANTHROPIC_API_KEY !== undefined) {
+    fs.writeFileSync("qwen-anthropic", JSON.stringify([process.env.ANTHROPIC_BASE_URL, process.env.ANTHROPIC_API_KEY]));
+  }
   process.exitCode = Number(process.env.QWEN_TEST_EXIT_CODE || "0");
 }
-`))}
+`)
+	if request.Session.Selected.Harness == settings.ClaudeCode {
+		executable := testTempDir(t).Join(entryPoint)
+		if err := os.WriteFile(executable.String(), script, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		config.Mounts[initconfig.InstallPath.Join(entryPoint)] = crun.Mount{Host: utils.Some(executable)}
+	} else {
+		config.Mounts[initconfig.InstallPath.Join(entryPoint)] = crun.Mount{File: utils.Some(script)}
+	}
 	request.Session.Canary = canary
 	request.Session.EntryPoint = entryPoint
 	request.Session.LaunchDevpts, err = terminal.ReadDevPtsFilesystemID()
 	if err != nil {
 		t.Fatal(err)
 	}
-	request.Session.Selected.Endpoint = testModelEndpoint(t, config.NetNS)
-	request.Session.Selected.APIKey = utils.Some("test-key")
+	selected := request.Session.Selected
+	selected.Protocol = protocol
+	selected.URL = testModelEndpoint(t, config.NetNS, selected.APIKey.Or(""))
+	if selected.Harness == settings.Codex {
+		selected.URL += "?api-version=2026-01-01"
+	}
 	config.Cmd = []string{sandboxLauncherPath.String()}
 	return request
 }
@@ -342,7 +372,10 @@ func TestContainerPreflight(t *testing.T) {
 	}
 	for _, test := range []struct {
 		name        string
+		harness     settings.Harness
+		protocol    endpoint.Protocol
 		model       utils.Option[string]
+		keyless     bool
 		dryRun      bool
 		terminal    bool
 		wantArg     string
@@ -350,6 +383,12 @@ func TestContainerPreflight(t *testing.T) {
 		exitCode    int
 	}{
 		{name: "select-first", wantArg: "--model=model-z"},
+		{name: "claude-select-first", harness: settings.ClaudeCode, protocol: endpoint.AnthropicMessages, wantArg: "--model=model-z"},
+		{name: "codex-select-first", harness: settings.Codex, protocol: endpoint.OpenAIResponses, wantArg: "--model=model-z"},
+		{name: "codex-keyless", harness: settings.Codex, protocol: endpoint.OpenAIResponses, keyless: true, wantArg: "--model=model-z"},
+		{name: "qwen-openai-responses", protocol: endpoint.OpenAIResponses, wantArg: "--model=model-z"},
+		{name: "qwen-keyless", keyless: true, wantArg: "--model=model-z"},
+		{name: "qwen-anthropic-messages", protocol: endpoint.AnthropicMessages, wantArg: "--model=model-z"},
 		{name: "workload-exit-status", wantArg: "--model=model-z", exitCode: 23},
 		{name: "keep-configured", model: utils.Some("model-a"), wantArg: "--model=model-a"},
 		{name: "dry-run", dryRun: true},
@@ -364,9 +403,26 @@ func TestContainerPreflight(t *testing.T) {
 			config.Environment["QWEN_TEST_EXIT_CODE"] = strconv.Itoa(test.exitCode)
 			workspace := testTempDir(t)
 			config.Mounts["/workspace"] = crun.Mount{Host: utils.Some(workspace), Writable: true}
+			harness := test.harness
+			if harness == "" {
+				harness = settings.QwenCode
+			}
+			protocol := test.protocol
+			if protocol == "" {
+				protocol = endpoint.OpenAIChatCompletions
+			}
+			key := utils.Some("test-key")
+			if test.keyless {
+				key = utils.None[string]()
+			}
 			request := testContainerInit(t, &config, initconfig.Request{
-				Session: initconfig.Session{Selected: &settings.Sandbox{Model: test.model}}, DryRun: test.dryRun,
-			})
+				Session: initconfig.Session{Selected: &settings.Sandbox{
+					Harness: harness, Model: test.model, APIKey: key,
+				}}, DryRun: test.dryRun,
+			}, protocol)
+			if harness == settings.QwenCode && test.keyless {
+				request.Session.Selected.URL += "?api-version=2026-01-01"
+			}
 			if test.terminal {
 				_, slave := testCrunPTY(t)
 				config.Files[0] = slave
@@ -390,8 +446,57 @@ func TestContainerPreflight(t *testing.T) {
 				if err != nil || json.Unmarshal(data, &flags) != nil || len(flags) == 0 || flags[0] != test.wantArg {
 					t.Fatalf("workload got %q, %v, want %q as its model flag", data, err, test.wantArg)
 				}
-				if !slices.Contains(flags, "--approval-mode=yolo") || !slices.Contains(flags, "--openai-api-key=test-key") {
-					t.Fatalf("workload did not receive configured Qwen flags: %q", flags)
+				switch harness {
+				case settings.ClaudeCode:
+					if !slices.Contains(flags, "--dangerously-skip-permissions") || !slices.Contains(flags, `{"sandbox":{"enabled":false}}`) {
+						t.Fatalf("workload did not receive configured Claude flags: %q", flags)
+					}
+					data, err := workspace.Join("claude-env").ReadFile()
+					var env []string
+					expected := []string{strings.TrimSuffix(request.Session.Selected.URL, "/v1"), "test-key"}
+					if err != nil || json.Unmarshal(data, &env) != nil || !slices.Equal(env, expected) {
+						t.Fatalf("workload got Claude settings %q, %v, want %q", env, err, expected)
+					}
+				case settings.Codex:
+					base, _, _ := strings.Cut(request.Session.Selected.URL, "?")
+					provider := strings.Join(flags, " ")
+					if !slices.Contains(flags, "--dangerously-bypass-approvals-and-sandbox") ||
+						!slices.Contains(flags, `model_provider="code-box"`) ||
+						!strings.Contains(provider, `base_url="`+base+`"`) || !strings.Contains(provider, `wire_api="responses"`) ||
+						!strings.Contains(provider, `query_params={"api-version"="2026-01-01"}`) {
+						t.Fatalf("workload did not receive configured Codex flags: %q", flags)
+					}
+					data, err := workspace.Join("codex-key").ReadFile()
+					hasEnvKey := strings.Contains(provider, `env_key="CODE_BOX_CODEX_API_KEY"`)
+					if test.keyless {
+						if hasEnvKey || !os.IsNotExist(err) {
+							t.Fatalf("keyless Codex workload received credential settings: %q, %v", flags, err)
+						}
+					} else if !hasEnvKey || err != nil || string(data) != "test-key" {
+						t.Fatalf("workload did not receive the Codex API key: %v", err)
+					}
+				case settings.QwenCode:
+					if !slices.Contains(flags, "--approval-mode=yolo") || !slices.Contains(flags, "--sandbox=false") {
+						t.Fatalf("workload did not receive configured Qwen flags: %q", flags)
+					}
+					if protocol == endpoint.AnthropicMessages {
+						data, err := workspace.Join("qwen-anthropic").ReadFile()
+						var env []string
+						expected := []string{strings.TrimSuffix(request.Session.Selected.URL, "/v1"), "test-key"}
+						if !slices.Contains(flags, "anthropic") || err != nil || json.Unmarshal(data, &env) != nil || !slices.Equal(env, expected) {
+							t.Fatalf("workload did not receive Qwen Anthropic settings: %q, %v", flags, err)
+						}
+					} else {
+						expected := "openai"
+						if protocol == endpoint.OpenAIResponses {
+							expected = "openai-responses"
+						}
+						key := request.Session.Selected.APIKey.Or("missing")
+						if !slices.Contains(flags, "--openai-api-key="+key) || !slices.Contains(flags, expected) ||
+							!slices.Contains(flags, request.Session.Selected.URL) {
+							t.Fatalf("workload did not receive Qwen OpenAI settings: %q", flags)
+						}
+					}
 				}
 			}
 		})
@@ -454,8 +559,10 @@ func TestCrunInitErrorReportsContainerOrigin(t *testing.T) {
 	t.Cleanup(func() { _ = stderr.Close() })
 	config.Files[2] = stderr
 	request := testContainerInit(t, config, initconfig.Request{Session: initconfig.Session{
-		Selected: &settings.Sandbox{Model: utils.Some("missing-model")},
-	}})
+		Selected: &settings.Sandbox{
+			Harness: settings.QwenCode, Model: utils.Some("missing-model"), APIKey: utils.Some("test-key"),
+		},
+	}}, endpoint.OpenAIChatCompletions)
 	if _, err := runContainerInit(t.Context(), config, request); err == nil {
 		t.Fatal("container accepted a missing model")
 	}
@@ -466,6 +573,9 @@ func TestCrunInitErrorReportsContainerOrigin(t *testing.T) {
 	if !strings.Contains(string(output), "origin=container ") || !strings.Contains(string(output), `configured model "missing-model" is missing`) {
 		t.Fatalf("container error log missing its origin or cause: %s", output)
 	}
+	if strings.Contains(string(output), "test harness version") {
+		t.Fatalf("startup probe ran before model validation: %s", output)
+	}
 }
 
 func TestCrunSandboxAndStdio(t *testing.T) {
@@ -474,9 +584,6 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 		return
 	}
 	workspace := config.Mounts["/workspace"].Host.OrPanic("missing workspace host path")
-	if err := prepareQwenState(workspace); err != nil {
-		t.Fatal(err)
-	}
 	private := workspace.Join(".git")
 	if _, err := private.MkdirAll(0o700); err != nil {
 		t.Fatal(err)
@@ -525,8 +632,7 @@ func TestCrunSandboxAndStdio(t *testing.T) {
 [[ -d /sys/devices ]]
 [[ $PPID == 1 ]]
 grep -zFxq -- --test-workload /proc/1/cmdline
-[[ -d "$HOME/.qwen" ]]
-printf settings > "$HOME/.qwen/settings.json"
+printf 'sandbox data' > "$HOME/home-probe"
 [[ $(hostname) == "$EXPECTED_HOSTNAME" ]]
 [[ $(umask) == 0077 ]]
 grep -q $'^NoNewPrivs:\t1$' /proc/self/status
@@ -581,8 +687,8 @@ printf diagnostic >&2
 	if data, err := os.ReadFile(diagnostics.Name()); err != nil || string(data) != "diagnostic" {
 		t.Errorf("workload stderr = %q, %v, want diagnostic", data, err)
 	}
-	if data, err := workspace.Join(".qwen/settings.json").ReadFile(); err != nil || string(data) != "settings" {
-		t.Fatalf("Qwen configuration did not persist: %q, %v", data, err)
+	if data, err := workspace.Join("home-probe").ReadFile(); err != nil || string(data) != "sandbox data" {
+		t.Fatalf("sandbox home write did not persist: %q, %v", data, err)
 	}
 	result, err := workspace.Join("result").Lstat()
 	if err != nil {
@@ -745,7 +851,7 @@ func TestCrunCancellationRemovesContainer(t *testing.T) {
 
 // findCrunState identifies the test container by its unique workspace mount.
 func findCrunState(workspace utils.AbsPath) (string, int, error) {
-	paths, err := filepath.Glob("/tmp/qwen-box-crun-*/state/*/status")
+	paths, err := filepath.Glob("/tmp/code-box-crun-*/state/*/status")
 	if err != nil {
 		return "", 0, err
 	}

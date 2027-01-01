@@ -1,5 +1,5 @@
-pkgbase = qwen-box-git
-	pkgdesc = Rootless Qwen Code sandbox with restricted filesystem and network access
+pkgbase = code-box-git
+	pkgdesc = Rootless coding harness sandbox with restricted filesystem and network access
 	pkgver = r0.g0000000
 	pkgrel = 4
 	url = https://github.com/pompon0/pompon0-qwen
@@ -15,11 +15,11 @@ pkgbase = qwen-box-git
 	depends = glibc
 	depends = nodejs>=22
 	depends = npm
-	provides = qwen-box
-	conflicts = qwen-box
+	provides = code-box
+	conflicts = code-box
 	options = !debug
 	options = !lto
-	source = qwen-box::git+https://github.com/pompon0/pompon0-qwen.git
+	source = code-box::git+https://github.com/pompon0/pompon0-qwen.git
 	sha256sums = SKIP
 
-pkgname = qwen-box-git
+pkgname = code-box-git

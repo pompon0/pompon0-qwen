@@ -76,7 +76,7 @@ func (t Tools) InstallNPMPackage(ctx context.Context, pkg NPMPackage) (installat
 	}
 	// Use an empty working directory and prefix so npm exec skips the workspace's
 	// dependencies and prepares the requested package in the host npm cache.
-	path, err := os.MkdirTemp("/tmp", "qwen-box-npm-")
+	path, err := os.MkdirTemp("/tmp", "code-box-npm-")
 	if err != nil {
 		return NPMInstallation{}, fmt.Errorf("MkdirTemp(npm working directory): %w", err)
 	}

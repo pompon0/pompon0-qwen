@@ -8,8 +8,8 @@ import (
 	"github.com/pompon0/pompon0-qwen/utils"
 )
 
-// workspaceMounts prepares the named sandbox's persistent home and Qwen state
-// and mounts the home alongside the project.
+// workspaceMounts prepares the named sandbox's persistent home and mounts it
+// alongside the project.
 func workspaceMounts(config *host.Config, sandboxHome utils.AbsPath, extra map[utils.AbsPath]crun.Mount) (map[utils.AbsPath]crun.Mount, error) {
 	home, project := config.Home(), config.Project()
 	if sandboxHome.Overlap(project) {
@@ -35,9 +35,6 @@ func workspaceMounts(config *host.Config, sandboxHome utils.AbsPath, extra map[u
 			return nil, fmt.Errorf("duplicate mount destination %q", target)
 		}
 		mounts[target] = mount
-	}
-	if err := prepareQwenState(resolvedHome); err != nil {
-		return nil, fmt.Errorf("prepareQwenState(%s): %w", resolvedHome, err)
 	}
 	return mounts, nil
 }

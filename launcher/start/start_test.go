@@ -35,7 +35,7 @@ func TestSandboxSupervisorParsesArguments(t *testing.T) {
 		want string
 		fail bool
 	}{
-		{args: []string{"--dryrun", "--help"}, want: "Usage: qwen-box [options] --dryrun SANDBOX"},
+		{args: []string{"--dryrun", "--help"}, want: "Usage: code-box [options] --dryrun SANDBOX"},
 		{args: []string{"--unknown-launcher-option"}, want: "unknown flag: --unknown-launcher-option", fail: true},
 		{args: []string{"--unknown-launcher-option\nadditional detail"}, want: "unknown flag: --unknown-launcher-option\nadditional detail", fail: true},
 	} {

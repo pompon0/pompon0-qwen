@@ -73,7 +73,7 @@ func (config *Config) run(ctx context.Context, cmd []string, run func(*crun.Crun
 		return fmt.Errorf("NewNetNS(): %w", err)
 	}
 	// Executables and libraries come from read-only host mounts. Writes to the
-	// project, cache, and shared Qwen state persist.
+	// project, cache, and shared harness state persist.
 	container := &crun.CrunConfig{
 		Crun:             config.HostTools.Crun,
 		Cmd:              cmd,

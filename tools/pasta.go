@@ -49,7 +49,7 @@ func (p *Pasta) WaitForReady(ctx context.Context) error {
 // the target namespace before signaling readiness. Canceling ctx stops and reaps
 // the process. Run removes the PID file and retains the private log on failure.
 func (p *Pasta) Run(ctx context.Context) (err error) {
-	path, err := os.MkdirTemp("/tmp", "qwen-box-pasta-")
+	path, err := os.MkdirTemp("/tmp", "code-box-pasta-")
 	if err != nil {
 		return fmt.Errorf("MkdirTemp(pasta runtime): %w", err)
 	}
